@@ -1,0 +1,76 @@
+"""HTTP integration tests for Solana 1-Bin Farmer web server (offline-safe)."""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+import unittest
+import urllib.request
+from pathlib import Path
+
+from farmer.web.server import create_server
+
+
+class TestWebServer(unittest.TestCase):
+    def setUp(self):
+        os.environ["FARMER_OFFLINE"] = "1"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.server, self.runtime = create_server("127.0.0.1", 0, Path(self.tmp.name), start_daemon=False)
+        self.port = self.server.server_address[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.runtime.stop()
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def _req(self, path: str, method: str = "GET", payload: dict | None = None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            data=data,
+            method=method,
+            headers={"Content-Type": "application/json"} if data is not None else {},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def test_full_api_workflow(self):
+        code, st = self._req("/api/status")
+        self.assertEqual(code, 200)
+        self.assertTrue(st["ok"])
+
+        code, sc = self._req("/api/screener")
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(len(sc["pools"]), 5)
+        top = sc["pools"][0]
+
+        # Create Dry-Run 1-bin task
+        code, created = self._req(
+            "/api/tasks/create",
+            method="POST",
+            payload={"pool": top["pool"], "bins": 1, "start_sol": 0.5, "dry_run": True},
+        )
+        self.assertEqual(code, 201)
+        tid = created["task"]["task_id"]
+
+        # Simulate 2 ping-pong flips (BID -> ASK -> BID)
+        _, sim1 = self._req(f"/api/tasks/{tid}/simulate", method="POST", payload={"direction": "pingpong"})
+        self.assertEqual(sim1["action"], "rebalanced_to_ask")
+        _, sim2 = self._req(f"/api/tasks/{tid}/simulate", method="POST", payload={"direction": "pingpong"})
+        self.assertEqual(sim2["action"], "rebalanced_to_bid")
+        self.assertGreater(sim2["task"]["fees_earned_sol"], 0.01)
+
+        # Close task and verify journal
+        _, closed = self._req(f"/api/tasks/{tid}/close", method="POST", payload={"reason": "API test"})
+        self.assertEqual(closed["task"]["status"], "CLOSED")
+
+        _, jn = self._req("/api/journal")
+        self.assertEqual(jn["summary"]["total_tasks"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

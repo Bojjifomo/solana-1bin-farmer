@@ -1,0 +1,12 @@
+{
+  "name": "solana-1bin-farmer-executor",
+  "private": true,
+  "type": "module",
+  "description": "Zero-swap 1-bin Meteora DLMM executor with active-bin inspection, dual-side fee stacking, and Jupiter exit swap.",
+  "dependencies": {
+    "@meteora-ag/dlmm": "1.9.14",
+    "@solana/web3.js": "1.98.4",
+    "bn.js": "5.2.2",
+    "bs58": "6.0.0"
+  }
+}

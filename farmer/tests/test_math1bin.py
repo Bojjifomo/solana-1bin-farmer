@@ -1,0 +1,114 @@
+"""Unit tests for pure 1-bin math, screener hard gates, and limit evaluation."""
+from __future__ import annotations
+
+import unittest
+
+from farmer.core.math1bin import (
+    compute_1bin_metrics,
+    compute_range_pct,
+    evaluate_limits,
+    ev_edge_per_cross_pct,
+    fee_binstep_ratio,
+)
+from farmer.core.screener import ActiveBinScreener, evaluate_pool, parse_meteora_pool, sample_offline_pools
+from farmer.core.settings import SettingsStore
+
+
+class TestMath1Bin(unittest.TestCase):
+    def test_fee_binstep_ratio_and_ev_edge(self):
+        # 100 bps / 2% fee = 2.0x ratio, positive EV edge
+        self.assertAlmostEqual(fee_binstep_ratio(2.0, 100), 2.0)
+        self.assertGreater(ev_edge_per_cross_pct(2.0, 100), 1.0)
+        # 100 bps / 0.5% fee = 0.5x ratio, negative EV edge
+        self.assertAlmostEqual(fee_binstep_ratio(0.5, 100), 0.5)
+        self.assertLess(ev_edge_per_cross_pct(0.5, 100), 0.0)
+
+    def test_range_pct(self):
+        self.assertAlmostEqual(compute_range_pct(1, 100), 1.0)
+        self.assertAlmostEqual(compute_range_pct(5, 100), 5.1, places=1)
+
+    def test_active_bin_yield_dominates_total_tvl(self):
+        # SKYNET-style pool: modest $33k 1h vol, $124k total TVL, but thin ~$4.9k active bin
+        m = compute_1bin_metrics(
+            base_fee_pct=2.0,
+            bin_step_bps=100,
+            pool_tvl_usd=124_000,
+            vol_5m_usd=3_500,
+            vol_1h_usd=33_000,
+            mcap_usd=2_100_000,
+            start_sol=1.0,
+            sol_price_usd=150.0,
+            onchain_active_bin_sol_eq=32.5,  # ~$4,875 active bin
+        )
+        self.assertEqual(m.fee_binstep_ratio, 2.0)
+        self.assertGreater(m.est_yield_1h_pct, 7.0)
+        self.assertIn(m.tier, ("A+", "A"))
+
+    def test_crowding_penalizes_score(self):
+        base = compute_1bin_metrics(
+            base_fee_pct=2.0, bin_step_bps=100, pool_tvl_usd=100_000,
+            vol_5m_usd=5000, vol_1h_usd=35_000, mcap_usd=2_000_000, crowding_ratio=1.2,
+        )
+        crowded = compute_1bin_metrics(
+            base_fee_pct=2.0, bin_step_bps=100, pool_tvl_usd=100_000,
+            vol_5m_usd=5000, vol_1h_usd=35_000, mcap_usd=2_000_000, crowding_ratio=8.0,
+        )
+        self.assertLess(crowded.score, base.score)
+
+    def test_evaluate_limits_tp_sl_tsl(self):
+        ok, why = evaluate_limits(
+            pnl_pct=21.0, peak_pnl_pct=21.0,
+            take_profit_pct=20.0, stop_loss_pct=-10.0,
+            trailing_stop_trigger_pct=10.0, trailing_stop_drop_pct=5.0,
+        )
+        self.assertTrue(ok)
+        self.assertIn("TP", why)
+
+        ok, why = evaluate_limits(
+            pnl_pct=-10.5, peak_pnl_pct=2.0,
+            take_profit_pct=20.0, stop_loss_pct=-10.0,
+            trailing_stop_trigger_pct=10.0, trailing_stop_drop_pct=5.0,
+        )
+        self.assertTrue(ok)
+        self.assertIn("SL", why)
+
+        # TSL 5% after +10%: peak +14%, now +9% -> closes!
+        ok, why = evaluate_limits(
+            pnl_pct=9.0, peak_pnl_pct=14.0,
+            take_profit_pct=20.0, stop_loss_pct=-10.0,
+            trailing_stop_trigger_pct=10.0, trailing_stop_drop_pct=5.0,
+        )
+        self.assertTrue(ok)
+        self.assertIn("TSL", why)
+
+        # Below TSL trigger: peak +8%, now +2% -> stays open
+        ok, _ = evaluate_limits(
+            pnl_pct=2.0, peak_pnl_pct=8.0,
+            take_profit_pct=20.0, stop_loss_pct=-10.0,
+            trailing_stop_trigger_pct=10.0, trailing_stop_drop_pct=5.0,
+        )
+        self.assertFalse(ok)
+
+
+class TestScreener(unittest.TestCase):
+    def test_offline_screener_ranks_positive_ev_pools(self):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        os.environ["FARMER_OFFLINE"] = "1"
+        with tempfile.TemporaryDirectory() as td:
+            cfg = SettingsStore(Path(td)).load()
+            res = ActiveBinScreener().scan(cfg)
+            pools = res["pools"]
+            self.assertGreaterEqual(len(pools), 5)
+            # Top pool should pass gates with ratio >= 1.5x
+            self.assertTrue(pools[0]["passes_gates"])
+            self.assertGreaterEqual(pools[0]["fee_binstep_ratio"], 1.5)
+            # ETCHY (100 bps / 0.8% fee -> 0.8x ratio) should fail hard gate
+            etchy = next(p for p in pools if p["symbol"] == "ETCHY")
+            self.assertFalse(etchy["passes_gates"])
+
+
+if __name__ == "__main__":
+    unittest.main()

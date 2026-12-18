@@ -1,0 +1,137 @@
+"""Stdlib-only API clients for Meteora DLMM, DexScreener, and RugCheck (fail-open)."""
+from __future__ import annotations
+
+import json
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+METEORA_BASE = "https://dlmm.datapi.meteora.ag"
+DEXSCREENER_BASE = "https://api.dexscreener.com"
+RUGCHECK_BASE = "https://api.rugcheck.xyz/v1"
+SOL_MINT = "So11111111111111111111111111111111111111112"
+
+
+def _ssl_context() -> ssl.SSLContext:
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+SSL_CONTEXT = _ssl_context()
+
+
+def http_json(url: str, timeout: float = 12.0, retries: int = 2) -> Any:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "solana-1bin-farmer/1.0",
+            "Accept": "application/json",
+        },
+    )
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=SSL_CONTEXT) as resp:
+                return json.load(resp)
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            last_err = exc
+            if attempt + 1 < retries:
+                time.sleep(0.5 * (attempt + 1))
+    raise RuntimeError(f"GET {url} failed: {last_err}") from last_err
+
+
+def list_sol_pools(page_size: int = 80, sort_by: str = "fee_tvl_ratio_24h:desc") -> list[dict]:
+    """Fetch top SOL-quoted Meteora DLMM pools."""
+    params = urllib.parse.urlencode(
+        {
+            "filter_by": f"(token_x_mint={SOL_MINT} || token_y_mint={SOL_MINT}) && tvl>=5000",
+            "sort_by": sort_by,
+            "page": 1,
+            "page_size": page_size,
+        }
+    )
+    data = http_json(f"{METEORA_BASE}/pools?{params}", timeout=15.0)
+    return list(data.get("data", []) if isinstance(data, dict) else [])
+
+
+def get_pool(address: str) -> dict:
+    data = http_json(f"{METEORA_BASE}/pools/{address}", timeout=12.0)
+    return data if isinstance(data, dict) else {}
+
+
+def dexscreener_tokens(mints: list[str]) -> dict[str, dict]:
+    """Batch-fetch token market cap, age, and aggregated DEX volume from DexScreener (up to 30 per call)."""
+    out: dict[str, dict] = {}
+    unique = [m for m in dict.fromkeys(mints) if m and m != SOL_MINT]
+    for i in range(0, len(unique), 28):
+        batch = unique[i : i + 28]
+        try:
+            rows = http_json(f"{DEXSCREENER_BASE}/tokens/v1/solana/{','.join(batch)}", timeout=10.0, retries=1)
+        except Exception:
+            continue
+        if not isinstance(rows, list):
+            continue
+        by_mint: dict[str, list[dict]] = {}
+        for pair in rows:
+            base = (pair.get("baseToken") or {}).get("address")
+            if base:
+                by_mint.setdefault(base, []).append(pair)
+        for mint, pairs in by_mint.items():
+            best = max(pairs, key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0))
+            agg_5m = sum(float((p.get("volume") or {}).get("m5") or 0) for p in pairs)
+            agg_1h = sum(float((p.get("volume") or {}).get("h1") or 0) for p in pairs)
+            agg_6h = sum(float((p.get("volume") or {}).get("h6") or 0) for p in pairs)
+            agg_24h = sum(float((p.get("volume") or {}).get("h24") or 0) for p in pairs)
+            created_ms = min((int(p.get("pairCreatedAt") or 0) for p in pairs if p.get("pairCreatedAt")), default=0)
+            out[mint] = {
+                "mcap_usd": float(best.get("marketCap") or best.get("fdv") or 0),
+                "price_usd": float(best.get("priceUsd") or 0),
+                "price_change_5m": float((best.get("priceChange") or {}).get("m5") or 0),
+                "price_change_1h": float((best.get("priceChange") or {}).get("h1") or 0),
+                "agg_vol_5m": agg_5m,
+                "agg_vol_1h": agg_1h,
+                "agg_vol_6h": agg_6h,
+                "agg_vol_24h": agg_24h,
+                "created_ms": created_ms,
+                "image_url": (best.get("info") or {}).get("imageUrl") or "",
+            }
+    return out
+
+
+def rugcheck_summary(mint: str) -> dict:
+    """Best-effort Token-2022 transfer fee & risk summary from RugCheck (fail-open)."""
+    try:
+        data = http_json(f"{RUGCHECK_BASE}/tokens/{mint}/report/summary", timeout=6.0, retries=1)
+        if not isinstance(data, dict):
+            return {"tax_pct": 0.0, "is_token_2022": False, "score": None, "risks": []}
+        risks = data.get("risks") or []
+        tax_pct = 0.0
+        is_2022 = False
+        for r in risks:
+            name = str(r.get("name") or "").lower()
+            desc = str(r.get("description") or "").lower()
+            if "transfer fee" in name or "token-2022" in name or "tax" in name:
+                is_2022 = True
+                val = str(r.get("value") or "")
+                num = "".join(ch for ch in val if ch.isdigit() or ch == ".")
+                if num:
+                    try:
+                        tax_pct = max(tax_pct, float(num))
+                    except ValueError:
+                        pass
+            elif "transfer fee" in desc:
+                is_2022 = True
+        return {
+            "tax_pct": tax_pct,
+            "is_token_2022": is_2022,
+            "score": data.get("score"),
+            "risks": [str(r.get("name") or "") for r in risks[:4]],
+        }
+    except Exception:
+        return {"tax_pct": 0.0, "is_token_2022": False, "score": None, "risks": []}

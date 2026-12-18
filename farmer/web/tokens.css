@@ -1,0 +1,57 @@
+/* Single semantic design token contract — Obsidian Trading Desk (WCAG 2.2 AA) */
+:root {
+  /* Surfaces */
+  --bg: #090b0f;
+  --surface: #11151d;
+  --elevated: #181e29;
+  --hover: #1e2533;
+
+  /* Borders */
+  --border: #252d3d;
+  --border-strong: #354056;
+
+  /* Ink */
+  --fg: #f1f4f9;
+  --fg-secondary: #b6c0d2;
+  --muted: #8b96ab;
+
+  /* Accents & Domain Signals */
+  --primary: #10b981;
+  --primary-hover: #059669;
+  --primary-ink: #03150e;
+  --bid: #10b981;
+  --bid-bg: rgba(16, 185, 129, 0.14);
+  --ask: #f59e0b;
+  --ask-bg: rgba(245, 158, 11, 0.16);
+  --danger: #ef4444;
+  --danger-bg: rgba(239, 68, 68, 0.14);
+  --warning: #f59e0b;
+  --info: #38bdf8;
+  --info-bg: rgba(56, 189, 248, 0.14);
+
+  /* Typography */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+
+  /* Radii & Rhythm */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur: 160ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
