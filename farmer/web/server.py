@@ -15,6 +15,7 @@ from typing import Any
 
 from .. import __version__
 from ..core import api, node_bridge, notify
+from ..core.backtester import run_strategy_matrix
 from ..core.engine import FarmerEngine
 from ..core.journal import JournalStore
 from ..core.screener import ActiveBinScreener
@@ -33,12 +34,38 @@ class AppRuntime:
         self.screener = ActiveBinScreener()
         self._stop_evt = threading.Event()
         self._daemon_thread: threading.Thread | None = None
+        self._watch_path = self.data_dir / "watchlist.json"
+        self.watchlist: set[str] = self._load_watchlist()
+        self.feed: list[dict[str, Any]] = []
 
+        self.push_feed("SYSTEM", f"Solana 1-Bin Farmer v{__version__} started")
         # Initial scan so the first page load has immediate data
         self.scan_now(inspect_onchain=False)
         if start_daemon:
             self._daemon_thread = threading.Thread(target=self._loop, daemon=True, name="farmer-daemon")
             self._daemon_thread.start()
+
+    def _load_watchlist(self) -> set[str]:
+        if not self._watch_path.exists():
+            return set()
+        try:
+            return set(json.loads(self._watch_path.read_text(encoding="utf-8")))
+        except Exception:
+            return set()
+
+    def toggle_watch(self, pool: str) -> list[str]:
+        if pool in self.watchlist:
+            self.watchlist.remove(pool)
+            self.push_feed("WATCH", f"Removed {pool[:8]}.. from watchlist")
+        else:
+            self.watchlist.add(pool)
+            self.push_feed("WATCH", f"Added {pool[:8]}.. to watchlist")
+        self._watch_path.write_text(json.dumps(sorted(self.watchlist)), encoding="utf-8")
+        return sorted(self.watchlist)
+
+    def push_feed(self, kind: str, msg: str) -> None:
+        self.feed.insert(0, {"ts": int(time.time()), "kind": kind, "msg": msg})
+        self.feed = self.feed[:40]
 
     def stop(self) -> None:
         self._stop_evt.set()
@@ -256,6 +283,14 @@ def make_handler(runtime: AppRuntime):
                 self._send_json({"ok": True, "settings": runtime.settings.load()})
                 return
 
+            if path == "/api/watchlist":
+                self._send_json({"ok": True, "watchlist": sorted(runtime.watchlist)})
+                return
+
+            if path == "/api/feed":
+                self._send_json({"ok": True, "feed": runtime.feed})
+                return
+
             self._serve_static(path)
 
         def do_POST(self) -> None:  # noqa: N802
@@ -266,6 +301,31 @@ def make_handler(runtime: AppRuntime):
             try:
                 if path == "/api/screener/scan":
                     res = runtime.scan_now(inspect_onchain=bool(body.get("inspect_onchain", False)))
+                    runtime.push_feed("SCAN", f"Scanned {len(res.get('pools', []))} pools ({res.get('source')})")
+                    self._send_json({"ok": True, **res})
+                    return
+
+                if path == "/api/watchlist/toggle":
+                    pool = str(body.get("pool") or "").strip()
+                    if not pool:
+                        self._send_json({"ok": False, "error": "pool is required"}, 400)
+                        return
+                    self._send_json({"ok": True, "watchlist": runtime.toggle_watch(pool)})
+                    return
+
+                if path == "/api/backtest":
+                    res = run_strategy_matrix(
+                        bin_step_bps=int(body.get("bin_step_bps") or 100),
+                        base_fee_pct=float(body.get("base_fee_pct") or 2.0),
+                        bins=max(1, min(15, int(body.get("bins") or 1))),
+                        initial_sol=max(0.05, float(body.get("initial_sol") or 1.0)),
+                        token_tax_pct=max(0.0, float(body.get("token_tax_pct") or 0.0)),
+                        seed=int(body.get("seed") or 42),
+                    )
+                    runtime.push_feed(
+                        "BACKTEST",
+                        f"Ran 5-regime matrix ({res['inputs']['bin_step_bps']}bps/{res['inputs']['base_fee_pct']}%, {res['inputs']['bins']} bin)",
+                    )
                     self._send_json({"ok": True, **res})
                     return
 

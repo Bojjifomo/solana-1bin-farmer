@@ -445,7 +445,7 @@ class FarmerEngine:
                 fee_sol = task.principal_sol * fee_rate
                 task.fees_earned_sol = round(task.fees_earned_sol + fee_sol, 6)
                 task.pending_sol = round(task.pending_sol + fee_sol, 6)
-                task.principal_tok = round(task.principal_sol / max(avg_fill_price, 1e-12), 8)
+                task.principal_tok = round(task.principal_tok + (task.principal_sol / max(avg_fill_price, 1e-12)), 8)
                 task.principal_sol = 0.0
             elif prev_bin != new_bin and task.lower_bin_id <= new_bin <= task.upper_bin_id:
                 # Partial ping-pong inside bin earns half-fill fee
@@ -459,7 +459,7 @@ class FarmerEngine:
                 sol_out = task.principal_tok * avg_fill_price
                 fee_sol = sol_out * fee_rate
                 task.fees_earned_sol = round(task.fees_earned_sol + fee_sol, 6)
-                task.principal_sol = round(sol_out + fee_sol, 6)
+                task.principal_sol = round(task.principal_sol + sol_out + fee_sol, 6)
                 task.principal_tok = 0.0
 
     def _execute_rebalance(self, task: FarmerTask, direction: str, cfg: dict[str, Any] | None = None) -> str:

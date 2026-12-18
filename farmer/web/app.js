@@ -1,55 +1,22 @@
 const state = {
-  tab: "radar",
+  view: "radar",
+  mode: "all",
+  win: "1h",
+  selectedPool: null,
   status: null,
   screener: null,
   tasks: [],
   journal: null,
   settings: null,
-  loadingRadar: true,
-  radarError: null,
+  watchlist: new Set(),
+  feed: [],
+  backtest: null,
+  loading: true,
+  error: null,
 };
 
 const $ = sel => document.querySelector(sel);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
-
-function toast(msg) {
-  const el = $("#toast");
-  el.textContent = msg;
-  el.hidden = false;
-  clearTimeout(toast._t);
-  toast._t = setTimeout(() => { el.hidden = true; }, 3200);
-}
-
-async function apiJson(path, opts = {}) {
-  const res = await fetch(path, {
-    headers: { "Content-Type": "application/json" },
-    ...opts,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok || data.ok === false) {
-    throw new Error(data.error || `HTTP ${res.status}`);
-  }
-  return data;
-}
-
-function fmtUsd(v) {
-  const n = Number(v || 0);
-  if (n >= 1e6) return `$${(n / 1e6).toFixed(2)}M`;
-  if (n >= 1e3) return `$${(n / 1e3).toFixed(1)}K`;
-  return `$${n.toFixed(0)}`;
-}
-
-function fmtSol(v, signed = false) {
-  const n = Number(v || 0);
-  const s = signed && n >= 0 ? "+" : "";
-  return `${s}${n.toFixed(4)} SOL`;
-}
-
-function fmtPct(v, signed = false) {
-  const n = Number(v || 0);
-  const s = signed && n >= 0 ? "+" : "";
-  return `${s}${n.toFixed(2)}%`;
-}
 
 function esc(s) {
   return String(s ?? "")
@@ -59,168 +26,332 @@ function esc(s) {
     .replace(/"/g, "&quot;");
 }
 
-function switchTab(name) {
-  state.tab = name;
-  for (const btn of $$(".tab-btn")) {
-    btn.setAttribute("aria-selected", String(btn.dataset.tab === name));
-  }
-  for (const sec of $$("main > section.panel")) {
-    sec.hidden = sec.id !== `panel-${name}`;
-  }
+function fmtUsd(v) {
+  const n = Number(v || 0);
+  if (n >= 1e6) return `$${(n / 1e6).toFixed(2)}M`;
+  if (n >= 1e3) return `$${(n / 1e3).toFixed(1)}k`;
+  return `$${n.toFixed(0)}`;
 }
 
-function renderStatus() {
+function fmtSol(v, signed = false) {
+  const n = Number(v || 0);
+  return `${signed && n >= 0 ? "+" : ""}${n.toFixed(4)}`;
+}
+
+function fmtPct(v, signed = false) {
+  const n = Number(v || 0);
+  return `${signed && n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+}
+
+function toast(msg) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.add("hidden"), 2800);
+}
+
+async function apiJson(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function switchView(view) {
+  state.view = view;
+  for (const b of $$(".topnav .tab")) b.setAttribute("aria-selected", String(b.dataset.view === view));
+  for (const b of $$(".bottomnav button")) b.classList.toggle("on", b.dataset.view === view);
+  for (const sec of $$(".left > section")) sec.hidden = sec.id !== `view-${view}`;
+  if (view === "backtest" && !state.backtest) runBacktest();
+}
+
+function renderTopBar() {
   const st = state.status;
   if (!st) return;
-  $("#versionTag").textContent = `v${st.version}`;
+  $("#verTag").textContent = `v${st.version}`;
+
+  const active = state.tasks.filter(t => t.status !== "CLOSED");
+  const deployed = active.reduce((a, t) => a + Number(t.initial_sol || 0), 0);
+  const stacked = active.reduce((a, t) => a + Number(t.liquidity_sol_eq || 0), 0);
+  const fees = active.reduce((a, t) => a + Number(t.fees_earned_sol || 0), 0);
+  const pnl = active.reduce((a, t) => a + Number(t.pnl_sol || 0), 0);
+
+  $("#taskCount").textContent = String(active.length);
+  $("#stDeployed").textContent = `${deployed.toFixed(3)} SOL`;
+  $("#stStacked").textContent = `${stacked.toFixed(3)} SOL`;
+  $("#stFees").textContent = `${fees.toFixed(4)} SOL`;
+  const pnlEl = $("#stPnl");
+  pnlEl.textContent = `${fmtSol(pnl, true)} SOL`;
+  pnlEl.className = pnl > 0 ? "pos" : pnl < 0 ? "neg" : "";
 
   const r = st.regime || { yield: "--", activity: "--", trend: "--" };
-  const yEl = $("#regimeYield");
-  yEl.textContent = `Yield: ${r.yield}`;
-  yEl.className = `pill ${r.yield === "High" ? "pill-bid" : r.yield === "Medium" ? "pill-ask" : ""}`;
+  const rc = $("#regimeChip");
+  rc.textContent = `● ${r.yield} Yield · ${r.trend}`;
+  rc.className = `chip ${r.trend === "Falling" ? "danger" : "live"}`;
 
-  const aEl = $("#regimeActivity");
-  aEl.textContent = `Activity: ${r.activity}`;
-  aEl.className = `pill ${aEl.textContent.includes("High") ? "pill-bid" : ""}`;
-
-  const tEl = $("#regimeTrend");
-  tEl.textContent = `Trend: ${r.trend}`;
-  tEl.className = `pill ${r.trend === "Choppy" ? "pill-bid" : r.trend === "Falling" ? "pill-danger" : "pill-info"}`;
-
-  const wEl = $("#walletPill");
+  const wChip = $("#walletChip");
+  const mChip = $("#modeChip");
   if (st.wallet?.configured && st.wallet?.pubkey) {
     const pk = st.wallet.pubkey;
-    wEl.textContent = `${pk.slice(0, 4)}..${pk.slice(-4)} · ${Number(st.wallet.balanceSol || 0).toFixed(2)} SOL`;
-    wEl.className = "pill pill-bid";
+    wChip.textContent = `${pk.slice(0, 4)}..${pk.slice(-4)} · ${Number(st.wallet.balanceSol || 0).toFixed(2)} SOL`;
+    wChip.className = "chip live";
+    mChip.textContent = "LIVE READY";
+    mChip.className = "chip live";
   } else {
-    wEl.textContent = st.offline ? "Mode: Offline Paper" : "Wallet: Paper Only";
-    wEl.className = "pill pill-info";
+    wChip.textContent = st.offline ? "offline" : "read-only";
+    wChip.className = "chip info";
+    mChip.textContent = "PAPER";
+    mChip.className = "chip paper";
   }
-
-  // Hero portfolio rollup
-  const active = state.tasks.filter(t => t.status !== "CLOSED");
-  const totalPnl = active.reduce((a, t) => a + Number(t.pnl_sol || 0), 0);
-  const totalFees = active.reduce((a, t) => a + Number(t.fees_earned_sol || 0), 0);
-  const deployed = active.reduce((a, t) => a + Number(t.initial_sol || 0), 0);
-  const liq = active.reduce((a, t) => a + Number(t.liquidity_sol_eq || 0), 0);
-  const rebs = active.reduce((a, t) => a + Number(t.rebalance_count || 0), 0);
-
-  const heroEl = $("#heroPnl");
-  heroEl.textContent = fmtSol(totalPnl, true);
-  heroEl.className = `hero-pnl ${totalPnl > 0 ? "pos" : totalPnl < 0 ? "neg" : ""}`;
-  $("#heroSub").textContent = `${active.length} active task${active.length === 1 ? "" : "s"} · ${totalFees.toFixed(4)} SOL fees stacked`;
-  $("#statDeployed").textContent = deployed.toFixed(3);
-  $("#statLiquidity").textContent = liq.toFixed(3);
-  $("#statRebalances").textContent = String(rebs);
-  $("#taskCountBadge").textContent = String(active.length);
-
-  if (state.journal?.summary) {
-    $("#statWinRate").textContent = `${Number(state.journal.summary.win_rate_pct || 0).toFixed(1)}%`;
-  }
+  $("#nWatch").textContent = String(state.watchlist.size);
 }
 
-function renderRadar() {
-  const box = $("#radarContainer");
-  if (state.loadingRadar) {
-    box.innerHTML = `<div class="skeleton-row"></div><div class="skeleton-row"></div><div class="skeleton-row"></div>`;
-    return;
-  }
-  if (state.radarError) {
-    box.innerHTML = `
-      <div class="state-box">
-        <h3>Screener scan failed</h3>
-        <p>${esc(state.radarError)}</p>
-        <button type="button" class="btn btn-primary" id="retryRadarBtn">Retry Scan</button>
-      </div>`;
-    $("#retryRadarBtn")?.addEventListener("click", () => runScan());
-    return;
-  }
-
-  const q = ($("#searchPool").value || "").trim().toLowerCase();
-  const onlyPass = $("#onlyPassing").checked;
-  const rows = (state.screener?.pools || []).filter(r => {
-    if (onlyPass && !r.passes_gates) return false;
+function filteredPools() {
+  const q = ($("#qSearch").value || "").trim().toLowerCase();
+  const minRatio = Number($("#minRatioFilter").value || 0);
+  const hideSkip = $("#hideSkip").checked;
+  return (state.screener?.pools || []).filter(r => {
+    if (state.mode === "pass" && !r.passes_gates) return false;
+    if (state.mode === "aplus" && r.tier !== "A+") return false;
+    if (state.mode === "watch" && !state.watchlist.has(r.pool)) return false;
+    if (hideSkip && r.tier === "SKIP") return false;
+    if (Number(r.fee_binstep_ratio || 0) < minRatio) return false;
     if (q && !r.symbol.toLowerCase().includes(q) && !r.pool.toLowerCase().includes(q)) return false;
     return true;
   });
+}
 
-  const ts = state.screener?.scanned_at ? new Date(state.screener.scanned_at * 1000).toLocaleTimeString() : "--";
-  $("#scanMeta").textContent = `${rows.length} pools · source: ${state.screener?.source || "idle"} · updated ${ts}`;
-
-  if (!rows.length) {
-    box.innerHTML = `
-      <div class="state-box">
-        <h3>No matching pools</h3>
-        <p>Relax the search filter or run a fresh Meteora scan.</p>
-        <button type="button" class="btn btn-primary" id="emptyScanBtn">Scan Pools</button>
-      </div>`;
-    $("#emptyScanBtn")?.addEventListener("click", () => runScan());
+function renderRadar() {
+  const root = $("#radarRoot");
+  if (state.loading) {
+    root.innerHTML = `<div class="skel"></div><div class="skel"></div><div class="skel"></div>`;
+    return;
+  }
+  if (state.error) {
+    root.innerHTML = `<div class="state-box"><h3>Scan error</h3><p>${esc(state.error)}</p><button type="button" class="btn btn-primary" id="retryScan">Retry</button></div>`;
+    $("#retryScan")?.addEventListener("click", runScan);
     return;
   }
 
-  const tbody = rows.map(r => {
-    const tierCls = r.tier === "A+" ? "pill-bid" : r.tier === "A" ? "pill-info" : r.tier === "B" ? "pill-ask" : "";
-    const taxBadge = r.tax_pct > 0 ? `<span class="pill pill-ask">Tax ${r.tax_pct}%</span>` : "";
-    const ratioCls = r.fee_binstep_ratio >= 1.5 ? "pos" : r.fee_binstep_ratio >= 1.0 ? "" : "neg";
+  const rows = filteredPools();
+  const w = state.win;
+  const ts = state.screener?.scanned_at ? new Date(state.screener.scanned_at * 1000).toLocaleTimeString() : "--";
+  $("#scanMeta").textContent = `${rows.length} pools · ${state.screener?.source || "idle"} · ${ts}`;
+
+  if (!rows.length) {
+    root.innerHTML = `<div class="state-box"><h3>No pools match filter</h3><p>Lower Min Ratio or switch to ALL mode.</p><button type="button" class="btn btn-primary" id="resetFilterBtn">Show All</button></div>`;
+    $("#resetFilterBtn")?.addEventListener("click", () => {
+      state.mode = "all";
+      $("#minRatioFilter").value = "0";
+      $("#hideSkip").checked = false;
+      $("#qSearch").value = "";
+      for (const b of $$("#modeSeg button")) b.classList.toggle("on", b.dataset.m === "all");
+      renderRadar();
+    });
+    return;
+  }
+
+  const volKey = `vol_${w}_usd`;
+  const feeKey = `fees_${w}_usd`;
+  const vtKey = `vol_tvl_${w}_pct`;
+
+  const body = rows.map(r => {
+    const sel = state.selectedPool === r.pool ? "selected" : "";
+    const watched = state.watchlist.has(r.pool);
+    const tierCls = r.tier === "A+" ? "badge-bid" : r.tier === "A" ? "badge-info" : r.tier === "B" ? "badge-ask" : "";
+    const ratioCls = r.fee_binstep_ratio >= 1.5 ? "pos" : r.fee_binstep_ratio < 1 ? "neg" : "";
+    const taxBadge = r.tax_pct > 0 ? `<span class="badge badge-ask">Tax ${r.tax_pct}%</span>` : "";
     return `
-      <tr>
+      <tr class="${sel}" data-pool="${esc(r.pool)}">
         <td>
-          <div class="pool-main">${esc(r.symbol)}/SOL <span class="pill ${tierCls}">${esc(r.tier)} · ${r.score}</span> ${taxBadge}</div>
+          <div class="pool-name">
+            <button type="button" class="btn-ghost watch-btn ${watched ? "watched" : ""}" data-pool="${esc(r.pool)}" aria-label="Toggle watchlist">${watched ? "★" : "☆"}</button>
+            <span>${esc(r.symbol)}/SOL</span>
+            <span class="badge ${tierCls}">${esc(r.tier)} ${r.score}</span>
+            ${taxBadge}
+          </div>
           <div class="pool-sub">${r.bin_step_bps} bps · ${r.base_fee_pct}% fee · MC ${fmtUsd(r.mcap_usd)}</div>
         </td>
-        <td class="${ratioCls}"><strong>${Number(r.fee_binstep_ratio).toFixed(2)}x</strong><div class="pool-sub">edge ${fmtPct(r.ev_edge_pct_per_cross, true)}</div></td>
-        <td>
+        <td class="r ${ratioCls}">
+          <strong>${Number(r.fee_binstep_ratio).toFixed(2)}x</strong>
+          <div class="pool-sub">edge ${fmtPct(r.ev_edge_pct_per_cross, true)}</div>
+        </td>
+        <td class="r">
           <strong>${fmtUsd(r.est_active_bin_tvl_usd)}</strong>
-          <div class="pool-sub">Pool ${fmtUsd(r.tvl_usd)} · share ${r.your_share_pct}%</div>
+          <div class="pool-sub">TVL ${fmtUsd(r.tvl_usd)}</div>
         </td>
-        <td>
-          <strong>${fmtUsd(r.vol_5m_usd)}</strong>
-          <div class="pool-sub">${r.vol_tvl_5m_pct}% V/T · ${fmtUsd(r.fees_5m_usd)} fee</div>
+        <td class="r">
+          <strong>${fmtUsd(r[volKey])}</strong>
+          <div class="pool-sub">${Number(r[vtKey] || 0).toFixed(1)}% V/T</div>
         </td>
-        <td>
-          <strong>${fmtUsd(r.vol_1h_usd)}</strong>
-          <div class="pool-sub">${r.vol_tvl_1h_pct}% V/T · ${fmtUsd(r.fees_1h_usd)} fee</div>
-        </td>
-        <td>
+        <td class="r">
           <strong class="${r.est_yield_1h_pct >= 5 ? "pos" : ""}">${Number(r.est_yield_1h_pct).toFixed(1)}%/h</strong>
-          <div class="pool-sub">5m ${Number(r.est_yield_5m_pct).toFixed(2)}%</div>
+          <div class="pool-sub">${fmtUsd(r[feeKey])} fee (${w})</div>
         </td>
-        <td>
-          <button type="button" class="btn btn-primary btn-sm open-farmer-btn" data-pool="${esc(r.pool)}">Farm 1-Bin</button>
+        <td class="r">
+          <button type="button" class="btn btn-primary quick-farm-btn" data-pool="${esc(r.pool)}">1-Bin</button>
         </td>
       </tr>`;
   }).join("");
 
-  box.innerHTML = `
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>Pool & Score</th>
-            <th>Fee / BinStep</th>
-            <th>Active Bin TVL</th>
-            <th>5m Vol / Fees</th>
-            <th>1h Vol / Fees</th>
-            <th>Est. Yield</th>
-            <th>Action</th>
-          </tr>
-        </thead>
-        <tbody>${tbody}</tbody>
-      </table>
-    </div>`;
+  root.innerHTML = `
+    <table>
+      <thead>
+        <tr>
+          <th>POOL<small>tier · bin step · fee · mc</small></th>
+          <th class="r">RATIO<small>fee/step · EV</small></th>
+          <th class="r">ACTIVE BIN<small>active · pool TVL</small></th>
+          <th class="r">VOL ${w.toUpperCase()}<small>vol / TVL %</small></th>
+          <th class="r">YIELD 1H<small>fees ${w}</small></th>
+          <th class="r">OPEN<small>drawer</small></th>
+        </tr>
+      </thead>
+      <tbody>${body}</tbody>
+    </table>`;
 
-  for (const btn of box.querySelectorAll(".open-farmer-btn")) {
-    btn.addEventListener("click", () => {
-      const row = (state.screener?.pools || []).find(x => x.pool === btn.dataset.pool);
-      openCreateModal(row);
+  for (const tr of root.querySelectorAll("tbody tr")) {
+    tr.addEventListener("click", e => {
+      if (e.target.closest(".watch-btn")) return;
+      state.selectedPool = tr.dataset.pool;
+      renderRadar();
+      renderDetail();
+    });
+  }
+  for (const wb of root.querySelectorAll(".watch-btn")) {
+    wb.addEventListener("click", async e => {
+      e.stopPropagation();
+      const res = await apiJson("/api/watchlist/toggle", { method: "POST", body: JSON.stringify({ pool: wb.dataset.pool }) });
+      state.watchlist = new Set(res.watchlist || []);
+      renderTopBar();
+      renderRadar();
     });
   }
 }
 
+function renderDetail() {
+  const pane = $("#detailPane");
+  const poolObj = (state.screener?.pools || []).find(p => p.pool === state.selectedPool) || (state.screener?.pools || [])[0];
+  if (!poolObj) {
+    pane.innerHTML = `<div class="state-box"><h3>No pool selected</h3><p>Run a scan to inspect Active-Bin metrics.</p></div>`;
+    return;
+  }
+  state.selectedPool = poolObj.pool;
+  const fcfg = state.settings?.farmer || {};
+  const lim = fcfg.default_limits || {};
+  const bins = fcfg.default_bins ?? 1;
+  const startSol = fcfg.default_start_sol ?? 0.5;
+  const rangePct = (((1 + poolObj.bin_step_bps / 10000) ** bins - 1) * 100).toFixed(2);
+
+  pane.innerHTML = `
+    <div class="detail-head">
+      <div>
+        <h2>${esc(poolObj.symbol)}/SOL</h2>
+        <div class="pool-sub">${poolObj.bin_step_bps} bps · ${poolObj.base_fee_pct}% fee · ${poolObj.passes_gates ? "PASS" : esc(poolObj.gate_notes.join(", "))}</div>
+      </div>
+      <span class="badge ${poolObj.tier === "A+" ? "badge-bid" : "badge-info"}">${esc(poolObj.tier)} · ${poolObj.score}</span>
+    </div>
+
+    <div class="detail-grid">
+      <div><div class="kv-k">Fee / BinStep</div><div class="kv-v ${poolObj.fee_binstep_ratio >= 1.5 ? "pos" : ""}">${Number(poolObj.fee_binstep_ratio).toFixed(2)}x</div></div>
+      <div><div class="kv-k">Est. Yield / 1h</div><div class="kv-v pos">${Number(poolObj.est_yield_1h_pct).toFixed(1)}%</div></div>
+      <div><div class="kv-k">Active Bin TVL</div><div class="kv-v">${fmtUsd(poolObj.est_active_bin_tvl_usd)}</div></div>
+      <div><div class="kv-k">Your Share</div><div class="kv-v">${Number(poolObj.your_share_pct).toFixed(1)}%</div></div>
+      <div><div class="kv-k">Crowding Ratio</div><div class="kv-v ${poolObj.crowding_ratio > 4 ? "warn" : ""}">${Number(poolObj.crowding_ratio).toFixed(2)}x</div></div>
+      <div><div class="kv-k">Token-2022 Tax</div><div class="kv-v ${poolObj.tax_pct > 0 ? "warn" : "pos"}">${Number(poolObj.tax_pct || 0).toFixed(1)}%</div></div>
+    </div>
+
+    <form class="plan-form" id="launchForm">
+      <h3>Launch 1-Bin Zero-Swap Plan</h3>
+      <div class="field-row">
+        <div class="field">
+          <label for="dBins">Bins (1-15)</label>
+          <input class="input" id="dBins" type="number" min="1" max="15" value="${bins}" required />
+        </div>
+        <div class="field">
+          <label for="dSol">Start SOL</label>
+          <input class="input" id="dSol" type="number" step="0.05" min="0.01" value="${startSol}" required />
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="dTp">Take Profit (%)</label>
+          <input class="input" id="dTp" type="number" step="1" value="${lim.take_profit_pct ?? 20}" />
+        </div>
+        <div class="field">
+          <label for="dSl">Stop Loss (%)</label>
+          <input class="input" id="dSl" type="number" step="1" value="${lim.stop_loss_pct ?? -10}" />
+        </div>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="dTslTrig">TSL Trigger (%)</label>
+          <input class="input" id="dTslTrig" type="number" step="1" value="${lim.trailing_stop_trigger_pct ?? 10}" />
+        </div>
+        <div class="field">
+          <label for="dTslDrop">TSL Drop (%)</label>
+          <input class="input" id="dTslDrop" type="number" step="1" value="${lim.trailing_stop_drop_pct ?? 5}" />
+        </div>
+      </div>
+      <div class="field">
+        <label for="dDelay">Anti-Whipsaw Delay (sec)</label>
+        <input class="input" id="dDelay" type="number" min="0" max="120" value="${fcfg.rebalance_delay_sec ?? 8}" />
+      </div>
+      <div class="plan-preview" id="planPreview">
+        SOL under price: -${rangePct}% · Rent ~0.042 SOL (returned on Close)
+      </div>
+      <label class="check-lbl mb-2">
+        <input type="checkbox" id="dDryRun" ${fcfg.default_dry_run !== false ? "checked" : ""} />
+        Dry-Run / Paper Mode
+      </label>
+      <button type="submit" class="btn btn-primary btn-block">Start 1-Bin Farmer</button>
+    </form>`;
+
+  $("#dBins")?.addEventListener("input", () => {
+    const b = Math.max(1, Math.min(15, Number($("#dBins").value || 1)));
+    const rp = (((1 + poolObj.bin_step_bps / 10000) ** b - 1) * 100).toFixed(2);
+    $("#planPreview").textContent = `SOL under price: -${rp}% · Rent ~0.042 SOL (returned on Close)`;
+  });
+
+  $("#launchForm")?.addEventListener("submit", async e => {
+    e.preventDefault();
+    try {
+      await apiJson("/api/tasks/create", {
+        method: "POST",
+        body: JSON.stringify({
+          pool: poolObj.pool,
+          symbol: poolObj.symbol,
+          token_mint: poolObj.token_mint,
+          bin_step_bps: poolObj.bin_step_bps,
+          base_fee_pct: poolObj.base_fee_pct,
+          entry_price: poolObj.token_price_usd || 1.0,
+          bins: Number($("#dBins").value || 1),
+          start_sol: Number($("#dSol").value || 0.5),
+          rebalance_delay_sec: Number($("#dDelay").value || 8),
+          dry_run: $("#dDryRun").checked,
+          limits: {
+            take_profit_pct: $("#dTp").value === "" ? null : Number($("#dTp").value),
+            stop_loss_pct: $("#dSl").value === "" ? null : Number($("#dSl").value),
+            trailing_stop_trigger_pct: $("#dTslTrig").value === "" ? null : Number($("#dTslTrig").value),
+            trailing_stop_drop_pct: $("#dTslDrop").value === "" ? null : Number($("#dTslDrop").value),
+          },
+        }),
+      });
+      toast(`Started 1-Bin Farmer on ${poolObj.symbol}/SOL`);
+      switchView("farmer");
+      await refreshAll();
+    } catch (err) {
+      toast(err.message);
+    }
+  });
+}
+
 function renderBinViz(task) {
-  // 9 slots centered on active_bin_id (-4 .. +4)
   const bars = [];
-  for (let offset = -4; offset <= 4; offset++) {
+  for (let offset = -5; offset <= 5; offset++) {
     const binId = task.active_bin_id + offset;
     const isActive = offset === 0;
     const inRange = binId >= task.lower_bin_id && binId <= task.upper_bin_id;
@@ -229,317 +360,323 @@ function renderBinViz(task) {
     else if (isActive) cls += " active";
     bars.push(`<div class="${cls}" title="Bin ${binId}${isActive ? " (Active)" : ""}"></div>`);
   }
-  return `<div class="bin-viz" aria-label="Bin range visualizer">${bars.join("")}</div>`;
+  return `<div class="bin-viz">${bars.join("")}</div>`;
 }
 
-function renderTasks() {
-  const box = $("#tasksContainer");
-  const showClosed = $("#showClosedTasks").checked;
+function renderFarmer() {
+  const root = $("#farmerRoot");
+  const showClosed = $("#showClosed").checked;
   const rows = state.tasks.filter(t => showClosed || t.status !== "CLOSED");
 
   if (!rows.length) {
-    box.innerHTML = `
-      <div class="state-box">
-        <h3>No active 1-bin tasks</h3>
-        <p>Pick a high Fee/BinStep pool from Active-Bin Radar to launch a Dry-Run or Live task.</p>
-        <button type="button" class="btn btn-primary" id="emptyGoRadar">Open Radar</button>
-      </div>`;
-    $("#emptyGoRadar")?.addEventListener("click", () => switchTab("radar"));
+    root.innerHTML = `<div class="state-box"><h3>No active 1-bin tasks</h3><p>Pick a pool in Radar and click Start 1-Bin Farmer in the right drawer.</p><button type="button" class="btn btn-primary" id="goRadarBtn">Open Radar</button></div>`;
+    $("#goRadarBtn")?.addEventListener("click", () => switchView("radar"));
     return;
   }
 
-  box.innerHTML = `<div class="task-list">${rows.map(t => {
-    const isClosed = t.status === "CLOSED";
-    const isRunning = t.status === "RUNNING";
-    const sidePill = t.side === "BID_SOL"
-      ? `<span class="pill pill-bid">${t.bins} bin · SOL ↓</span>`
-      : `<span class="pill pill-ask">${t.bins} bin · TOK ↑</span>`;
-    const modePill = t.dry_run ? `<span class="pill pill-info">DRY-RUN</span>` : `<span class="pill pill-bid">LIVE</span>`;
-    const statusPill = isRunning
-      ? `<span class="pill pill-bid">RUNNING</span>`
-      : isClosed
-        ? `<span class="pill">CLOSED</span>`
-        : `<span class="pill pill-ask">PAUSED</span>`;
+  root.innerHTML = `<div class="task-list">${rows.map(t => {
+    const closed = t.status === "CLOSED";
+    const running = t.status === "RUNNING";
+    const sideBadge = t.side === "BID_SOL"
+      ? `<span class="badge badge-bid">${t.bins} bin · SOL ↓</span>`
+      : `<span class="badge badge-ask">${t.bins} bin · TOK ↑</span>`;
     const pnlCls = t.pnl_sol > 0 ? "pos" : t.pnl_sol < 0 ? "neg" : "";
     const tokCls = t.token_delta_pct >= 0 ? "pos" : "neg";
     const lastEv = (t.events || [])[0];
-    const limTxt = [
-      t.take_profit_pct != null ? `TP +${t.take_profit_pct}%` : null,
-      t.stop_loss_pct != null ? `SL ${t.stop_loss_pct}%` : null,
-      t.trailing_stop_trigger_pct != null ? `TSL ${t.trailing_stop_drop_pct}%@${t.trailing_stop_trigger_pct}%` : null,
-    ].filter(Boolean).join(" · ") || "No limits";
-
     return `
-      <article class="task-row" data-tid="${esc(t.task_id)}">
+      <article class="task-row">
         <div class="task-head">
           <div class="task-title">
             <strong>#${esc(t.task_id)} ${esc(t.symbol)}/SOL</strong>
-            ${statusPill} ${sidePill} ${modePill}
-            <span class="version-tag">${t.bin_step_bps}bps / ${t.base_fee_pct}% (${t.range_pct}% span)</span>
+            <span class="badge ${running ? "badge-bid" : closed ? "" : "badge-ask"}">${esc(t.status)}</span>
+            ${sideBadge}
+            <span class="badge ${t.dry_run ? "badge-info" : "badge-bid"}">${t.dry_run ? "PAPER" : "LIVE"}</span>
+            <span class="muted mono">${t.bin_step_bps}bps/${t.base_fee_pct}% (${t.range_pct}%)</span>
           </div>
           <div class="task-actions">
-            ${!isClosed && t.dry_run ? `<button type="button" class="btn btn-sm act-sim" data-tid="${esc(t.task_id)}">Sim Ping-Pong</button>` : ""}
-            ${!isClosed ? `<button type="button" class="btn btn-sm act-topup" data-tid="${esc(t.task_id)}">+ SOL</button>` : ""}
-            ${!isClosed ? `<button type="button" class="btn btn-sm act-toggle" data-tid="${esc(t.task_id)}" data-run="${isRunning}">${isRunning ? "Pause" : "Resume"}</button>` : ""}
-            ${!isClosed ? `<button type="button" class="btn btn-danger btn-sm act-close" data-tid="${esc(t.task_id)}">Close</button>` : ""}
+            ${!closed && t.dry_run ? `<button type="button" class="btn act-sim" data-id="${esc(t.task_id)}">Sim Ping-Pong</button>` : ""}
+            ${!closed ? `<button type="button" class="btn act-topup" data-id="${esc(t.task_id)}">+ SOL</button>` : ""}
+            ${!closed ? `<button type="button" class="btn act-toggle" data-id="${esc(t.task_id)}" data-run="${running}">${running ? "Pause" : "Resume"}</button>` : ""}
+            ${!closed ? `<button type="button" class="btn btn-danger act-close" data-id="${esc(t.task_id)}">Close</button>` : ""}
           </div>
         </div>
         ${renderBinViz(t)}
         <div class="task-grid">
-          <div>
-            <div class="metric-k">Net PnL</div>
-            <div class="metric-val ${pnlCls}">${fmtSol(t.pnl_sol, true)} (${fmtPct(t.pnl_pct, true)})</div>
-          </div>
-          <div>
-            <div class="metric-k">Liquidity (Stacked)</div>
-            <div class="metric-val">${Number(t.liquidity_sol_eq).toFixed(4)} SOL <span class="version-tag">/ ${Number(t.initial_sol).toFixed(3)}</span></div>
-          </div>
-          <div>
-            <div class="metric-k">Fees Earned</div>
-            <div class="metric-val pos">${Number(t.fees_earned_sol).toFixed(4)} SOL</div>
-          </div>
-          <div>
-            <div class="metric-k">Token Δ · Rebalances</div>
-            <div class="metric-val"><span class="${tokCls}">${fmtPct(t.token_delta_pct, true)}</span> · ${t.rebalance_count}x</div>
-          </div>
+          <div><div class="kv-k">Net PnL</div><div class="metric-val ${pnlCls}">${fmtSol(t.pnl_sol, true)} SOL (${fmtPct(t.pnl_pct, true)})</div></div>
+          <div><div class="kv-k">Stacked Liq</div><div class="metric-val">${Number(t.liquidity_sol_eq).toFixed(4)} <span class="muted">/ ${Number(t.initial_sol).toFixed(3)}</span></div></div>
+          <div><div class="kv-k">Fees Stacked</div><div class="metric-val pos">${Number(t.fees_earned_sol).toFixed(4)} SOL</div></div>
+          <div><div class="kv-k">Token Δ · Flips</div><div class="metric-val"><span class="${tokCls}">${fmtPct(t.token_delta_pct, true)}</span> · ${t.rebalance_count}x</div></div>
         </div>
-        <div class="task-events">
-          <span>Limits: ${esc(limTxt)} · Tx Costs: ${Number(t.tx_costs_sol).toFixed(5)} SOL</span>
+        <div class="task-foot">
+          <span class="mono">TP ${t.take_profit_pct ?? "--"}% · SL ${t.stop_loss_pct ?? "--"}% · TSL ${t.trailing_stop_drop_pct ?? "--"}%@${t.trailing_stop_trigger_pct ?? "--"}% · Gas ${Number(t.tx_costs_sol).toFixed(5)}</span>
           <span>${lastEv ? esc(lastEv.msg) : ""}</span>
         </div>
       </article>`;
   }).join("")}</div>`;
 
-  for (const b of box.querySelectorAll(".act-sim")) {
+  for (const b of root.querySelectorAll(".act-sim")) {
     b.addEventListener("click", async () => {
-      try {
-        const res = await apiJson(`/api/tasks/${b.dataset.tid}/simulate`, {
-          method: "POST",
-          body: JSON.stringify({ direction: "pingpong" }),
-        });
-        toast(`Simulated cycle: ${res.action}`);
-        await refreshAll();
-      } catch (e) { toast(e.message); }
+      const r = await apiJson(`/api/tasks/${b.dataset.id}/simulate`, { method: "POST", body: JSON.stringify({ direction: "pingpong" }) });
+      toast(`Cycle: ${r.action}`);
+      await refreshAll();
     });
   }
-  for (const b of box.querySelectorAll(".act-topup")) {
+  for (const b of root.querySelectorAll(".act-topup")) {
     b.addEventListener("click", async () => {
-      const val = window.prompt("Add SOL to this task (min 0.01):", "0.25");
-      if (!val) return;
-      try {
-        await apiJson(`/api/tasks/${b.dataset.tid}/topup`, {
-          method: "POST",
-          body: JSON.stringify({ amount_sol: Number(val) }),
-        });
-        toast(`Added ${val} SOL`);
-        await refreshAll();
-      } catch (e) { toast(e.message); }
+      const amt = window.prompt("Top-up SOL (min 0.01):", "0.25");
+      if (!amt) return;
+      await apiJson(`/api/tasks/${b.dataset.id}/topup`, { method: "POST", body: JSON.stringify({ amount_sol: Number(amt) }) });
+      toast(`Queued +${amt} SOL`);
+      await refreshAll();
     });
   }
-  for (const b of box.querySelectorAll(".act-toggle")) {
+  for (const b of root.querySelectorAll(".act-toggle")) {
     b.addEventListener("click", async () => {
-      const action = b.dataset.run === "true" ? "pause" : "resume";
-      try {
-        await apiJson(`/api/tasks/${b.dataset.tid}/${action}`, { method: "POST" });
-        toast(`Task ${action}d`);
-        await refreshAll();
-      } catch (e) { toast(e.message); }
+      const act = b.dataset.run === "true" ? "pause" : "resume";
+      await apiJson(`/api/tasks/${b.dataset.id}/${act}`, { method: "POST" });
+      toast(`Task ${act}d`);
+      await refreshAll();
     });
   }
-  for (const b of box.querySelectorAll(".act-close")) {
+  for (const b of root.querySelectorAll(".act-close")) {
     b.addEventListener("click", async () => {
-      try {
-        await apiJson(`/api/tasks/${b.dataset.tid}/close`, {
-          method: "POST",
-          body: JSON.stringify({ reason: "Manual close" }),
-        });
-        toast("Task closed and recorded in Journal");
-        await refreshAll();
-      } catch (e) { toast(e.message); }
+      await apiJson(`/api/tasks/${b.dataset.id}/close`, { method: "POST", body: JSON.stringify({ reason: "Manual close" }) });
+      toast("Task closed & logged to Journal");
+      await refreshAll();
     });
   }
 }
 
-function renderJournal() {
-  const box = $("#journalContainer");
-  const entries = state.journal?.entries || [];
-  const s = state.journal?.summary || {};
-  $("#journalMeta").textContent = `${s.total_tasks || 0} closed · Net ${fmtSol(s.total_pnl_sol || 0, true)} · Fees ${fmtSol(s.total_fees_sol || 0)} · Win rate ${Number(s.win_rate_pct || 0).toFixed(1)}%`;
+function sparkSvg(curve) {
+  if (!curve || curve.length < 2) return "";
+  const min = Math.min(...curve);
+  const max = Math.max(...curve);
+  const span = Math.max(max - min, 0.0001);
+  const pts = curve.map((v, i) => {
+    const x = ((i / (curve.length - 1)) * 100).toFixed(1);
+    const y = (32 - ((v - min) / span) * 28).toFixed(1);
+    return `${x},${y}`;
+  }).join(" ");
+  const color = curve[curve.length - 1] >= curve[0] ? "var(--green)" : "var(--red)";
+  return `<svg class="spark-svg" viewBox="0 0 100 36" preserveAspectRatio="none"><polyline fill="none" stroke="${color}" stroke-width="1.8" points="${pts}" /></svg>`;
+}
 
-  if (!entries.length) {
-    box.innerHTML = `
-      <div class="state-box">
-        <h3>No closed tasks yet</h3>
-        <p>Closed Dry-Run and Live tasks are logged here with True Net PnL, stacked fees, and tx costs.</p>
-      </div>`;
+function renderBacktest() {
+  const root = $("#btRoot");
+  const bt = state.backtest;
+  if (!bt) {
+    root.innerHTML = `<div class="skel"></div><div class="skel"></div>`;
     return;
   }
-
-  const rows = entries.map(e => `
+  const rows = (bt.summaries || []).map(s => `
     <tr>
-      <td><strong>${esc(e.symbol)}/SOL</strong><div class="pool-sub">${e.bins} bin · ${e.dry_run ? "Dry-Run" : "Live"}</div></td>
-      <td>${Number(e.initial_sol).toFixed(3)} SOL</td>
-      <td class="pos">${Number(e.fees_sol).toFixed(4)} SOL</td>
-      <td class="${e.pnl_sol >= 0 ? "pos" : "neg"}"><strong>${fmtSol(e.pnl_sol, true)}</strong> (${fmtPct(e.pnl_pct, true)})</td>
-      <td>${e.rebalance_count}x</td>
-      <td>${esc(e.close_reason)}</td>
+      <td><strong>${esc(s.label)}</strong></td>
+      <td class="r">${esc(s.win_regimes)}</td>
+      <td class="r ${s.avg_pnl_pct >= 0 ? "pos" : "neg"}"><strong>${fmtPct(s.avg_pnl_pct, true)}</strong></td>
+      <td class="r ${s.loro_ex_best_pct >= 0 ? "pos" : "neg"}">${fmtPct(s.loro_ex_best_pct, true)}</td>
+      <td class="r warn">${Number(s.worst_dd_pct).toFixed(2)}%</td>
+      <td class="r">${Number(s.avg_swap_tax_sol).toFixed(4)}</td>
     </tr>`).join("");
 
-  box.innerHTML = `
-    <div class="table-wrap">
+  const cards = (bt.optimal_regime_runs || []).map(r => `
+    <div class="regime-item">
+      <div class="regime-name">${esc(r.regime.replace(/_/g, " "))}</div>
+      <div class="metric-val ${r.pnl_pct >= 0 ? "pos" : "neg"}">${fmtPct(r.pnl_pct, true)}</div>
+      ${sparkSvg(r.equity_curve)}
+      <div class="pool-sub">Fees ${Number(r.fees_earned_sol).toFixed(3)} · ${r.rebalance_count} flips</div>
+      <div class="pool-sub">${esc(r.close_reason)}</div>
+    </div>`).join("");
+
+  root.innerHTML = `
+    <div class="tablewrap">
       <table>
         <thead>
-          <tr><th>Pool</th><th>Initial</th><th>Fees</th><th>Net PnL</th><th>Rebalances</th><th>Close Reason</th></tr>
+          <tr>
+            <th>STRATEGY / EXIT RULE</th>
+            <th class="r">WIN</th>
+            <th class="r">AVG PNL</th>
+            <th class="r">LORO EX-BEST</th>
+            <th class="r">MAX DD</th>
+            <th class="r">SWAP/TAX SOL</th>
+          </tr>
         </thead>
         <tbody>${rows}</tbody>
       </table>
-    </div>`;
+    </div>
+    <div class="regime-grid">${cards}</div>`;
+}
+
+function renderJournal() {
+  const root = $("#journalRoot");
+  const s = state.journal?.summary || {};
+  const entries = state.journal?.entries || [];
+  $("#journalSummary").textContent = `${s.total_tasks || 0} closed · Win ${Number(s.win_rate_pct || 0).toFixed(1)}% · Net ${fmtSol(s.total_pnl_sol || 0, true)} SOL · Fees ${Number(s.total_fees_sol || 0).toFixed(4)} SOL`;
+
+  if (!entries.length) {
+    root.innerHTML = `<div class="state-box"><h3>No closed tasks yet</h3><p>Close a Dry-Run or Live task to log True Net PnL here.</p></div>`;
+    return;
+  }
+
+  root.innerHTML = `
+    <table>
+      <thead>
+        <tr><th>POOL</th><th class="r">INITIAL</th><th class="r">FEES</th><th class="r">NET PNL</th><th class="r">FLIPS</th><th>EXIT REASON</th></tr>
+      </thead>
+      <tbody>
+        ${entries.map(e => `
+          <tr>
+            <td><strong>${esc(e.symbol)}/SOL</strong> <span class="badge">${e.bins}b · ${e.dry_run ? "PAPER" : "LIVE"}</span></td>
+            <td class="r">${Number(e.initial_sol).toFixed(3)}</td>
+            <td class="r pos">${Number(e.fees_sol).toFixed(4)}</td>
+            <td class="r ${e.pnl_sol >= 0 ? "pos" : "neg"}"><strong>${fmtSol(e.pnl_sol, true)}</strong> (${fmtPct(e.pnl_pct, true)})</td>
+            <td class="r">${e.rebalance_count}x</td>
+            <td>${esc(e.close_reason)}</td>
+          </tr>`).join("")}
+      </tbody>
+    </table>`;
+}
+
+function renderFeed() {
+  const list = $("#actList");
+  if (!state.feed.length) {
+    list.innerHTML = `<div class="act-row"><span class="muted">No events yet</span></div>`;
+    return;
+  }
+  list.innerHTML = state.feed.slice(0, 15).map(ev => `
+    <div class="act-row">
+      <span><span class="badge">${esc(ev.kind)}</span> ${esc(ev.msg)}</span>
+      <span class="muted mono">${new Date(ev.ts * 1000).toLocaleTimeString()}</span>
+    </div>`).join("");
 }
 
 function hydrateSettings() {
-  const cfg = state.settings;
-  if (!cfg) return;
-  $("#sMinRatio").value = cfg.screener?.min_fee_binstep_ratio ?? 1.0;
-  $("#sMinFee").value = cfg.screener?.min_base_fee_pct ?? 0.8;
-  $("#sMinMc").value = cfg.screener?.min_mcap_usd ?? 400000;
-  $("#sMinVol1h").value = cfg.screener?.min_vol_1h_usd ?? 8000;
-  $("#sMaxCrowd").value = cfg.screener?.max_crowding_ratio ?? 6.0;
-  $("#sScanSec").value = cfg.screener?.scan_interval_sec ?? 45;
-
-  $("#fBins").value = cfg.farmer?.default_bins ?? 1;
-  $("#fStartSol").value = cfg.farmer?.default_start_sol ?? 0.5;
-  $("#fDelay").value = cfg.farmer?.rebalance_delay_sec ?? 8;
-  $("#fDownCut").value = cfg.farmer?.max_consecutive_down_flips ?? 6;
-  $("#fJupSlip").value = cfg.farmer?.jupiter_slippage_pct ?? 3.0;
-  $("#fPrio").value = cfg.farmer?.meteora_priority_fee_sol ?? 0.00001;
-  $("#fAutoEnabled").checked = Boolean(cfg.auto_spawn?.enabled);
-  $("#fSellOnClose").checked = Boolean(cfg.farmer?.jupiter_sell_on_close ?? true);
-}
-
-function openCreateModal(row = null) {
-  const fcfg = state.settings?.farmer || {};
-  const lim = fcfg.default_limits || {};
-  $("#mPool").value = row?.pool || "";
-  $("#mSymbol").value = row?.symbol || "";
-  $("#mBinStep").value = row?.bin_step_bps || 100;
-  $("#mBaseFee").value = row?.base_fee_pct || 2.0;
-  $("#mMint").value = row?.token_mint || "";
-  $("#mPrice").value = row?.token_price_usd || 1.0;
-  $("#mBins").value = fcfg.default_bins ?? 1;
-  $("#mSol").value = fcfg.default_start_sol ?? 0.5;
-  $("#mDelay").value = fcfg.rebalance_delay_sec ?? 8;
-  $("#mTp").value = lim.take_profit_pct ?? 20;
-  $("#mSl").value = lim.stop_loss_pct ?? -10;
-  $("#mTslTrig").value = lim.trailing_stop_trigger_pct ?? 10;
-  $("#mTslDrop").value = lim.trailing_stop_drop_pct ?? 5;
-  $("#mDryRun").checked = Boolean(fcfg.default_dry_run ?? true);
-  $("#createModal").showModal();
+  const c = state.settings;
+  if (!c) return;
+  $("#sMinRatio").value = c.screener?.min_fee_binstep_ratio ?? 1.0;
+  $("#sMinFee").value = c.screener?.min_base_fee_pct ?? 0.8;
+  $("#sMinMc").value = c.screener?.min_mcap_usd ?? 400000;
+  $("#sMinVol1h").value = c.screener?.min_vol_1h_usd ?? 8000;
+  $("#fBins").value = c.farmer?.default_bins ?? 1;
+  $("#fStartSol").value = c.farmer?.default_start_sol ?? 0.5;
+  $("#fDelay").value = c.farmer?.rebalance_delay_sec ?? 8;
+  $("#fDownCut").value = c.farmer?.max_consecutive_down_flips ?? 6;
+  $("#fJupSlip").value = c.farmer?.jupiter_slippage_pct ?? 3.0;
+  $("#fPrio").value = c.farmer?.meteora_priority_fee_sol ?? 0.00001;
+  $("#fAutoEnabled").checked = Boolean(c.auto_spawn?.enabled);
+  $("#fSellOnClose").checked = Boolean(c.farmer?.jupiter_sell_on_close ?? true);
 }
 
 async function runScan() {
-  state.loadingRadar = true;
-  state.radarError = null;
+  state.loading = true;
+  state.error = null;
   renderRadar();
   try {
     state.screener = await apiJson("/api/screener/scan", { method: "POST", body: JSON.stringify({}) });
-    state.loadingRadar = false;
-    await refreshStatus();
-    renderRadar();
-    toast("Screener updated");
+    state.loading = false;
+    await refreshAll();
+    toast("Screener refreshed");
   } catch (e) {
-    state.loadingRadar = false;
-    state.radarError = e.message;
+    state.loading = false;
+    state.error = e.message;
     renderRadar();
   }
 }
 
-async function refreshStatus() {
-  state.status = await apiJson("/api/status");
-  renderStatus();
+async function runBacktest() {
+  state.backtest = null;
+  renderBacktest();
+  try {
+    state.backtest = await apiJson("/api/backtest", {
+      method: "POST",
+      body: JSON.stringify({
+        bin_step_bps: Number($("#btBinStep").value || 100),
+        base_fee_pct: Number($("#btFee").value || 2.0),
+        bins: Number($("#btBins").value || 1),
+        initial_sol: Number($("#btSol").value || 1.0),
+        token_tax_pct: Number($("#btTax").value || 0),
+      }),
+    });
+    renderBacktest();
+  } catch (e) {
+    toast(e.message);
+  }
 }
 
 async function refreshAll() {
   try {
-    const [st, sc, tk, jn, cfg] = await Promise.all([
+    const [st, sc, tk, jn, cfg, wl, fd] = await Promise.all([
       apiJson("/api/status"),
       apiJson("/api/screener"),
       apiJson("/api/tasks?all=1"),
       apiJson("/api/journal"),
       apiJson("/api/settings"),
+      apiJson("/api/watchlist"),
+      apiJson("/api/feed"),
     ]);
     state.status = st;
     state.screener = sc;
     state.tasks = tk.tasks || [];
     state.journal = jn;
     state.settings = cfg.settings;
-    state.loadingRadar = false;
-    state.radarError = null;
-    renderStatus();
+    state.watchlist = new Set(wl.watchlist || []);
+    state.feed = fd.feed || [];
+    state.loading = false;
+    state.error = null;
+    renderTopBar();
     renderRadar();
-    renderTasks();
+    renderDetail();
+    renderFarmer();
     renderJournal();
+    renderFeed();
     hydrateSettings();
   } catch (e) {
-    state.loadingRadar = false;
-    state.radarError = e.message;
+    state.loading = false;
+    state.error = e.message;
     renderRadar();
   }
 }
 
-// Event bindings
-for (const btn of $$(".tab-btn")) {
-  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+// Event listeners
+for (const b of $$(".topnav .tab, .bottomnav button")) {
+  b.addEventListener("click", () => switchView(b.dataset.view));
 }
-$("#btnScan").addEventListener("click", () => runScan());
-$("#btnNewTask").addEventListener("click", () => openCreateModal());
-$("#searchPool").addEventListener("input", renderRadar);
-$("#onlyPassing").addEventListener("change", renderRadar);
-$("#showClosedTasks").addEventListener("change", renderTasks);
-$("#closeCreateModal").addEventListener("click", () => $("#createModal").close());
-$("#cancelCreateModal").addEventListener("click", () => $("#createModal").close());
+for (const b of $$("#modeSeg button")) {
+  b.addEventListener("click", () => {
+    state.mode = b.dataset.m;
+    for (const x of $$("#modeSeg button")) x.classList.toggle("on", x === b);
+    renderRadar();
+  });
+}
+for (const b of $$("#winSeg button")) {
+  b.addEventListener("click", () => {
+    state.win = b.dataset.w;
+    for (const x of $$("#winSeg button")) x.classList.toggle("on", x === b);
+    renderRadar();
+  });
+}
 
-$("#createTaskForm").addEventListener("submit", async e => {
-  e.preventDefault();
-  try {
-    const payload = {
-      pool: $("#mPool").value.trim(),
-      symbol: $("#mSymbol").value.trim(),
-      token_mint: $("#mMint").value.trim(),
-      bin_step_bps: Number($("#mBinStep").value || 100),
-      base_fee_pct: Number($("#mBaseFee").value || 2.0),
-      entry_price: Number($("#mPrice").value || 1.0),
-      bins: Number($("#mBins").value || 1),
-      start_sol: Number($("#mSol").value || 0.5),
-      rebalance_delay_sec: Number($("#mDelay").value || 8),
-      dry_run: $("#mDryRun").checked,
-      limits: {
-        take_profit_pct: $("#mTp").value === "" ? null : Number($("#mTp").value),
-        stop_loss_pct: $("#mSl").value === "" ? null : Number($("#mSl").value),
-        trailing_stop_trigger_pct: $("#mTslTrig").value === "" ? null : Number($("#mTslTrig").value),
-        trailing_stop_drop_pct: $("#mTslDrop").value === "" ? null : Number($("#mTslDrop").value),
-      },
-    };
-    await apiJson("/api/tasks/create", { method: "POST", body: JSON.stringify(payload) });
-    $("#createModal").close();
-    switchTab("farmer");
-    toast(`Farmer task started for ${payload.symbol}`);
-    await refreshAll();
-  } catch (err) {
-    toast(err.message);
-  }
-});
+$("#qSearch").addEventListener("input", renderRadar);
+$("#minRatioFilter").addEventListener("change", renderRadar);
+$("#hideSkip").addEventListener("change", renderRadar);
+$("#showClosed").addEventListener("change", renderFarmer);
+$("#btnQuickScan").addEventListener("click", runScan);
+$("#btnFeed").addEventListener("click", () => $("#actPanel").classList.toggle("hidden"));
+$("#closeFeedBtn").addEventListener("click", () => $("#actPanel").classList.add("hidden"));
+$("#btnSettings").addEventListener("click", () => $("#settingsModal").showModal());
+$("#closeSettingsBtn").addEventListener("click", () => $("#settingsModal").close());
+
+$("#btForm").addEventListener("submit", e => { e.preventDefault(); runBacktest(); });
 
 $("#settingsForm").addEventListener("submit", async e => {
   e.preventDefault();
-  try {
-    const patch = {
+  await apiJson("/api/settings", {
+    method: "POST",
+    body: JSON.stringify({
       screener: {
         min_fee_binstep_ratio: Number($("#sMinRatio").value),
         min_base_fee_pct: Number($("#sMinFee").value),
         min_mcap_usd: Number($("#sMinMc").value),
         min_vol_1h_usd: Number($("#sMinVol1h").value),
-        max_crowding_ratio: Number($("#sMaxCrowd").value),
-        scan_interval_sec: Number($("#sScanSec").value),
       },
       farmer: {
         default_bins: Number($("#fBins").value),
@@ -550,29 +687,29 @@ $("#settingsForm").addEventListener("submit", async e => {
         meteora_priority_fee_sol: Number($("#fPrio").value),
         jupiter_sell_on_close: $("#fSellOnClose").checked,
       },
-      auto_spawn: {
-        enabled: $("#fAutoEnabled").checked,
-      },
-    };
-    await apiJson("/api/settings", { method: "POST", body: JSON.stringify(patch) });
-    toast("Settings saved");
-    await refreshAll();
-  } catch (err) {
-    toast(err.message);
-  }
+      auto_spawn: { enabled: $("#fAutoEnabled").checked },
+    }),
+  });
+  $("#settingsModal").close();
+  toast("Settings saved");
+  await refreshAll();
 });
 
 $("#btnResetSettings").addEventListener("click", async () => {
-  try {
-    await apiJson("/api/settings/reset", { method: "POST" });
-    toast("Settings reset to defaults");
-    await refreshAll();
-  } catch (err) {
-    toast(err.message);
-  }
+  await apiJson("/api/settings/reset", { method: "POST" });
+  toast("Settings reset");
+  await refreshAll();
+});
+
+window.addEventListener("keydown", e => {
+  if (e.target.matches("input,select,textarea")) return;
+  if (e.key === "/") { e.preventDefault(); $("#qSearch").focus(); }
+  if (e.key === "1") switchView("radar");
+  if (e.key === "2") switchView("farmer");
+  if (e.key === "3") switchView("backtest");
+  if (e.key === "4") switchView("journal");
+  if (e.key === "Escape") $("#actPanel").classList.add("hidden");
 });
 
 refreshAll();
-setInterval(() => {
-  if (!document.hidden) refreshAll();
-}, 10000);
+setInterval(() => { if (!document.hidden) refreshAll(); }, 10000);

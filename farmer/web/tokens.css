@@ -1,52 +1,65 @@
-/* Single semantic design token contract — Obsidian Trading Desk (WCAG 2.2 AA) */
+/* ==========================================================================
+   SOLANA 1-BIN FARMER — "OBSIDIAN PRO" DESIGN SYSTEM (LP-Terminal DNA)
+   Layered charcoal surfaces · Hybrid Inter + JetBrains Mono (tabular-nums)
+   WCAG 2.2 AA contrast · Zero generic purple-blue SaaS gradients
+   ========================================================================== */
 :root {
-  /* Surfaces */
-  --bg: #090b0f;
-  --surface: #11151d;
-  --elevated: #181e29;
-  --hover: #1e2533;
+  /* Layered Charcoal Surfaces */
+  --bg: #080b10;
+  --surface-1: #0c1018;
+  --surface-2: #111722;
+  --surface-3: #17202e;
+  --row: #101621;
+  --row-hover: #172131;
 
-  /* Borders */
-  --border: #252d3d;
-  --border-strong: #354056;
+  /* Hairline Borders */
+  --line: #212c3f;
+  --line-strong: #334560;
 
   /* Ink */
-  --fg: #f1f4f9;
-  --fg-secondary: #b6c0d2;
-  --muted: #8b96ab;
+  --text: #edf2f7;
+  --text-secondary: #b6c2d6;
+  --muted: #8b9bb4;
+  --faint: #657690;
 
-  /* Accents & Domain Signals */
+  /* Domain Signals & Solana Identity */
+  --accent: #a78bfa;
+  --accent-glow: rgba(167, 139, 250, 0.16);
+  --green: #34d399;
+  --green-bg: rgba(52, 211, 153, 0.12);
+  --green-border: rgba(52, 211, 153, 0.42);
+  --yellow: #fbbf24;
+  --yellow-bg: rgba(251, 191, 36, 0.14);
+  --yellow-border: rgba(251, 191, 36, 0.45);
+  --red: #f87171;
+  --red-bg: rgba(248, 113, 113, 0.14);
+  --red-border: rgba(248, 113, 113, 0.5);
+  --blue: #38bdf8;
+  --blue-bg: rgba(56, 189, 248, 0.12);
+  --blue-border: rgba(56, 189, 248, 0.42);
+
+  /* Primary Execution Button */
   --primary: #10b981;
   --primary-hover: #059669;
   --primary-ink: #03150e;
-  --bid: #10b981;
-  --bid-bg: rgba(16, 185, 129, 0.14);
-  --ask: #f59e0b;
-  --ask-bg: rgba(245, 158, 11, 0.16);
-  --danger: #ef4444;
-  --danger-bg: rgba(239, 68, 68, 0.14);
-  --warning: #f59e0b;
-  --info: #38bdf8;
-  --info-bg: rgba(56, 189, 248, 0.14);
 
   /* Typography */
-  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  --font-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+  --sans: "Inter", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
-  /* Radii & Rhythm */
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
-  --space-1: 4px;
-  --space-2: 8px;
-  --space-3: 12px;
-  --space-4: 16px;
-  --space-5: 20px;
-  --space-6: 24px;
+  /* Radii & Spacing */
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 12px;
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
 
   /* Motion */
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --dur: 160ms;
+  --dur: 150ms;
 }
 
 @media (prefers-reduced-motion: reduce) {

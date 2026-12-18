@@ -1,271 +1,218 @@
 <!doctype html>
-<html lang="en">
+<html lang="id">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Solana 1-Bin Farmer</title>
-  <link rel="stylesheet" href="/tokens.css?v=1" />
-  <link rel="stylesheet" href="/style.css?v=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#080b10" />
+  <title>Solana 1-Bin Farmer · Meteora DLMM</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" />
+  <link rel="stylesheet" href="/tokens.css?v=2" />
+  <link rel="stylesheet" href="/style.css?v=2" />
 </head>
 <body>
-  <div class="shell">
-    <header class="topbar">
-      <div class="brand">
-        <h1>Solana 1-Bin Farmer</h1>
-        <span class="version-tag" id="versionTag">v1.0.0</span>
-      </div>
-      <div class="status-strip" aria-label="System and market regime status">
-        <span class="pill" id="regimeYield">Yield: --</span>
-        <span class="pill" id="regimeActivity">Activity: --</span>
-        <span class="pill" id="regimeTrend">Trend: --</span>
-        <span class="pill" id="walletPill">Wallet: Paper</span>
-      </div>
-    </header>
-
-    <section class="hero-band" aria-label="Portfolio summary">
-      <div class="hero-primary">
-        <span class="hero-label">Active Farmer Net PnL</span>
-        <div class="hero-pnl" id="heroPnl">+0.0000 SOL</div>
-        <div class="hero-sub" id="heroSub">0 active tasks · 0.0000 SOL fees stacked</div>
-      </div>
-      <div class="hero-stats">
-        <div class="stat-cell">
-          <div class="stat-k">Deployed SOL</div>
-          <div class="stat-v num" id="statDeployed">0.000</div>
-        </div>
-        <div class="stat-cell">
-          <div class="stat-k">Compounded Liq</div>
-          <div class="stat-v num" id="statLiquidity">0.000</div>
-        </div>
-        <div class="stat-cell">
-          <div class="stat-k">Rebalances</div>
-          <div class="stat-v num" id="statRebalances">0</div>
-        </div>
-        <div class="stat-cell">
-          <div class="stat-k">Journal Win Rate</div>
-          <div class="stat-v num" id="statWinRate">0.0%</div>
-        </div>
-      </div>
-    </section>
-
-    <nav class="nav-row" aria-label="Primary sections">
-      <div class="tabs" role="tablist">
-        <button type="button" class="tab-btn" role="tab" data-tab="radar" aria-selected="true">Active-Bin Radar</button>
-        <button type="button" class="tab-btn" role="tab" data-tab="farmer" aria-selected="false">Farmer Tasks (<span id="taskCountBadge">0</span>)</button>
-        <button type="button" class="tab-btn" role="tab" data-tab="journal" aria-selected="false">Journal</button>
-        <button type="button" class="tab-btn" role="tab" data-tab="settings" aria-selected="false">Settings</button>
-      </div>
-      <div class="nav-actions">
-        <button type="button" class="btn" id="btnScan">Scan Pools</button>
-        <button type="button" class="btn btn-primary" id="btnNewTask">New 1-Bin Task</button>
-      </div>
+  <header class="top">
+    <div class="brand">◈ 1-BIN <b>FARMER</b> <small id="verTag">v1.0.0</small></div>
+    <nav class="topnav" role="tablist" aria-label="Primary views">
+      <button type="button" class="tab" role="tab" data-view="radar" aria-selected="true">Radar</button>
+      <button type="button" class="tab" role="tab" data-view="farmer" aria-selected="false">Farmer <span class="tab-count" id="taskCount">0</span></button>
+      <button type="button" class="tab" role="tab" data-view="backtest" aria-selected="false">Backtest</button>
+      <button type="button" class="tab" role="tab" data-view="journal" aria-selected="false">Journal</button>
     </nav>
+    <div class="stat">deployed <b id="stDeployed">0.000</b></div>
+    <div class="stat">stacked <b id="stStacked">0.000</b></div>
+    <div class="stat">fees <b class="pos" id="stFees">0.0000</b></div>
+    <div class="stat">net pnl <b id="stPnl">+0.0000</b></div>
+    <div class="spacer"></div>
+    <button type="button" class="chip" id="btnFeed" title="Live activity feed">Feed</button>
+    <button type="button" class="chip" id="btnSettings" title="Screener & Farmer settings">Settings</button>
+    <span class="chip paper" id="modeChip">PAPER</span>
+    <span class="chip info" id="walletChip">read-only</span>
+    <span class="chip live" id="regimeChip">● --</span>
+  </header>
 
-    <main>
-      <!-- TAB 1: Active-Bin Radar -->
-      <section class="panel" id="panel-radar" role="tabpanel">
-        <div class="toolbar">
-          <div class="filter-group">
-            <input type="search" class="input" id="searchPool" placeholder="Filter symbol or pool address" aria-label="Filter pools" />
-            <label class="checkbox-label">
-              <input type="checkbox" id="onlyPassing" />
-              Passing gates only
-            </label>
-          </div>
-          <div class="filter-group">
-            <span class="version-tag" id="scanMeta">Waiting for scan</span>
-          </div>
-        </div>
-        <div id="radarContainer"></div>
-      </section>
-
-      <!-- TAB 2: Active Farmer Tasks -->
-      <section class="panel" id="panel-farmer" role="tabpanel" hidden>
-        <div class="toolbar">
-          <div class="filter-group">
-            <span class="version-tag">Zero-swap ping-pong rebalance with dual-side fee stacking</span>
-          </div>
-          <div class="filter-group">
-            <label class="checkbox-label">
-              <input type="checkbox" id="showClosedTasks" />
-              Show closed
-            </label>
-          </div>
-        </div>
-        <div id="tasksContainer"></div>
-      </section>
-
-      <!-- TAB 3: Trade Journal -->
-      <section class="panel" id="panel-journal" role="tabpanel" hidden>
-        <div class="toolbar">
-          <div class="filter-group">
-            <span class="version-tag" id="journalMeta">Closed task True Net PnL history</span>
-          </div>
-          <div class="filter-group">
-            <a class="btn btn-sm" href="/api/journal.csv" download="solana-1bin-journal.csv">Export CSV</a>
-          </div>
-        </div>
-        <div id="journalContainer"></div>
-      </section>
-
-      <!-- TAB 4: Settings -->
-      <section class="panel" id="panel-settings" role="tabpanel" hidden>
-        <form id="settingsForm">
-          <div class="settings-grid">
-            <div class="settings-section">
-              <h2>Screener Hard Gates</h2>
-              <div class="field-row">
-                <div class="field">
-                  <label for="sMinRatio">Min Fee / BinStep Ratio</label>
-                  <input class="input" id="sMinRatio" type="number" step="0.1" min="0.5" />
-                </div>
-                <div class="field">
-                  <label for="sMinFee">Min Base Fee (%)</label>
-                  <input class="input" id="sMinFee" type="number" step="0.1" min="0.1" />
-                </div>
-              </div>
-              <div class="field-row">
-                <div class="field">
-                  <label for="sMinMc">Min Market Cap ($)</label>
-                  <input class="input" id="sMinMc" type="number" step="50000" min="0" />
-                </div>
-                <div class="field">
-                  <label for="sMinVol1h">Min Volume 1h ($)</label>
-                  <input class="input" id="sMinVol1h" type="number" step="1000" min="0" />
-                </div>
-              </div>
-              <div class="field-row">
-                <div class="field">
-                  <label for="sMaxCrowd">Max Crowding Ratio</label>
-                  <input class="input" id="sMaxCrowd" type="number" step="0.5" min="1" />
-                </div>
-                <div class="field">
-                  <label for="sScanSec">Scan Interval (sec)</label>
-                  <input class="input" id="sScanSec" type="number" step="5" min="15" />
-                </div>
-              </div>
-            </div>
-
-            <div class="settings-section">
-              <h2>Farmer Execution & Auto-Spawn</h2>
-              <div class="field-row">
-                <div class="field">
-                  <label for="fBins">Default Bins (1-15)</label>
-                  <input class="input" id="fBins" type="number" min="1" max="15" />
-                </div>
-                <div class="field">
-                  <label for="fStartSol">Default Start SOL</label>
-                  <input class="input" id="fStartSol" type="number" step="0.05" min="0.01" />
-                </div>
-              </div>
-              <div class="field-row">
-                <div class="field">
-                  <label for="fDelay">Rebalance Delay (sec)</label>
-                  <input class="input" id="fDelay" type="number" min="0" max="120" />
-                </div>
-                <div class="field">
-                  <label for="fDownCut">Max Consecutive Down-Flips</label>
-                  <input class="input" id="fDownCut" type="number" min="1" max="20" />
-                </div>
-              </div>
-              <div class="field-row">
-                <div class="field">
-                  <label for="fJupSlip">Close Jupiter Slippage (%)</label>
-                  <input class="input" id="fJupSlip" type="number" step="0.5" min="0.1" />
-                </div>
-                <div class="field">
-                  <label for="fPrio">Priority Fee (SOL)</label>
-                  <input class="input" id="fPrio" type="number" step="0.00001" min="0.000001" />
-                </div>
-              </div>
-              <label class="checkbox-label">
-                <input type="checkbox" id="fAutoEnabled" />
-                Enable Auto-Spawn (respects 1 coin = 1 task, 24h cooldown, max/day)
-              </label>
-              <label class="checkbox-label">
-                <input type="checkbox" id="fSellOnClose" />
-                Sell leftover tokens to SOL on Close (Jupiter)
-              </label>
-            </div>
-          </div>
-          <div class="toolbar toolbar-foot">
-            <button type="button" class="btn btn-danger" id="btnResetSettings">Reset Defaults</button>
-            <button type="submit" class="btn btn-primary">Save Settings</button>
-          </div>
-        </form>
-      </section>
-    </main>
+  <div class="practicebar" id="practiceBar">
+    <span>PAPER / DRY-RUN DEFAULT · Zero-swap ping-pong + dual-side fee stacking siap dites tanpa burn SOL.</span>
+    <button type="button" class="btn" id="btnQuickScan">Scan Now</button>
   </div>
 
-  <!-- Create 1-Bin Task Modal -->
-  <dialog class="modal" id="createModal" aria-labelledby="createModalTitle">
-    <form id="createTaskForm">
+  <main class="workspace">
+    <!-- LEFT MASTER PANE -->
+    <div class="left">
+      <!-- VIEW 1: ACTIVE-BIN RADAR -->
+      <section id="view-radar">
+        <div class="bar">
+          <span class="title">ACTIVE-BIN RADAR</span>
+          <div class="seg" id="modeSeg" role="group" aria-label="Pool filter mode">
+            <button type="button" data-m="all" class="on">ALL</button>
+            <button type="button" data-m="pass">PASS</button>
+            <button type="button" data-m="aplus">A+ ONLY</button>
+            <button type="button" data-m="watch">WATCH <span id="nWatch">0</span></button>
+          </div>
+          <span class="spacer"></span>
+          <div class="seg" id="winSeg" role="group" aria-label="Volume window">
+            <button type="button" data-w="5m">5m</button>
+            <button type="button" data-w="1h" class="on">1h</button>
+            <button type="button" data-w="6h">6h</button>
+            <button type="button" data-w="24h">24h</button>
+          </div>
+        </div>
+        <div class="bar filters">
+          <input class="input" id="qSearch" type="search" placeholder="Search symbol or pool address (/)" autocomplete="off" />
+          <label class="check-lbl">
+            Min Ratio
+            <select class="select" id="minRatioFilter">
+              <option value="0">All</option>
+              <option value="1" selected>1.0x+</option>
+              <option value="1.5">1.5x+</option>
+              <option value="2">2.0x+</option>
+            </select>
+          </label>
+          <label class="check-lbl">
+            <input type="checkbox" id="hideSkip" />
+            Hide SKIP
+          </label>
+          <span class="spacer"></span>
+          <span class="muted mono" id="scanMeta">--</span>
+        </div>
+        <div class="tablewrap" id="radarRoot"></div>
+      </section>
+
+      <!-- VIEW 2: FARMER TASKS -->
+      <section id="view-farmer" hidden>
+        <div class="bar">
+          <span class="title">1-BIN FARMER TASKS</span>
+          <span class="muted">Zero-swap BID ⇄ ASK ping-pong · fees stacked automatically</span>
+          <span class="spacer"></span>
+          <label class="check-lbl">
+            <input type="checkbox" id="showClosed" />
+            Show closed
+          </label>
+        </div>
+        <div id="farmerRoot"></div>
+      </section>
+
+      <!-- VIEW 3: BACKTEST LAB -->
+      <section id="view-backtest" hidden>
+        <div class="bar">
+          <span class="title">OPEN / EXIT BACKTEST LAB</span>
+          <span class="muted">5-regime 1m replay · LORO ex-best validation · realistic LVR, slippage &amp; Token-2022 tax</span>
+        </div>
+        <div class="bt-wrap">
+          <form class="bt-controls" id="btForm">
+            <div class="field">
+              <label for="btBinStep">Bin Step (bps)</label>
+              <select class="select" id="btBinStep">
+                <option value="80">80 bps (0.8%)</option>
+                <option value="100" selected>100 bps (1.0%)</option>
+                <option value="125">125 bps (1.25%)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="btFee">Base Fee (%)</label>
+              <select class="select" id="btFee">
+                <option value="0.5">0.5%</option>
+                <option value="1.0">1.0%</option>
+                <option value="2.0" selected>2.0%</option>
+                <option value="2.5">2.5%</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="btBins">Bins</label>
+              <input class="input" id="btBins" type="number" min="1" max="15" value="1" />
+            </div>
+            <div class="field">
+              <label for="btSol">Start SOL</label>
+              <input class="input" id="btSol" type="number" step="0.25" min="0.1" value="1.0" />
+            </div>
+            <div class="field">
+              <label for="btTax">Token-2022 Tax (%)</label>
+              <input class="input" id="btTax" type="number" step="0.5" min="0" max="10" value="0" />
+            </div>
+            <button type="submit" class="btn btn-primary">Run 5-Regime Backtest</button>
+          </form>
+          <div id="btRoot"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: JOURNAL -->
+      <section id="view-journal" hidden>
+        <div class="bar">
+          <span class="title">TRADE JOURNAL</span>
+          <span class="muted mono" id="journalSummary">--</span>
+          <span class="spacer"></span>
+          <a class="btn" href="/api/journal.csv" download="solana-1bin-journal.csv">Export CSV</a>
+        </div>
+        <div class="tablewrap" id="journalRoot"></div>
+      </section>
+    </div>
+
+    <!-- RIGHT DETAIL & LAUNCH DRAWER (LP-Terminal style) -->
+    <aside class="right" id="detailPane" aria-label="Pool detail and 1-bin launch plan">
+      <div class="state-box">
+        <h3>Select a pool</h3>
+        <p>Click any pool in Radar to inspect Active-Bin EV math and launch a 1-Bin Farmer task.</p>
+      </div>
+    </aside>
+  </main>
+
+  <!-- MOBILE BOTTOM NAV -->
+  <nav class="bottomnav" aria-label="Mobile navigation">
+    <button type="button" data-view="radar" class="on">Radar</button>
+    <button type="button" data-view="farmer">Farmer</button>
+    <button type="button" data-view="backtest">Backtest</button>
+    <button type="button" data-view="journal">Journal</button>
+  </nav>
+
+  <!-- CORNER ACTIVITY FEED -->
+  <aside class="actpanel hidden" id="actPanel" aria-label="Live activity feed">
+    <div class="actpanel-head">
+      <span>Live Activity Feed</span>
+      <button type="button" class="btn-ghost" id="closeFeedBtn">Close</button>
+    </div>
+    <div id="actList"></div>
+  </aside>
+
+  <!-- SETTINGS MODAL -->
+  <dialog class="modal" id="settingsModal" aria-labelledby="settingsTitle">
+    <form id="settingsForm">
       <div class="modal-head">
-        <h2 id="createModalTitle">Create 1-Bin Farmer Task</h2>
-        <button type="button" class="btn btn-sm" id="closeCreateModal" aria-label="Close modal">Close</button>
+        <h2 id="settingsTitle">Screener &amp; Farmer Settings</h2>
+        <button type="button" class="btn" id="closeSettingsBtn">Close</button>
       </div>
       <div class="modal-body">
-        <div class="field">
-          <label for="mPool">Meteora DLMM Pool Address</label>
-          <input class="input" id="mPool" required placeholder="Pool pubkey" />
+        <div class="field-row">
+          <div class="field"><label for="sMinRatio">Min Fee / BinStep</label><input class="input" id="sMinRatio" type="number" step="0.1" /></div>
+          <div class="field"><label for="sMinFee">Min Base Fee (%)</label><input class="input" id="sMinFee" type="number" step="0.1" /></div>
         </div>
         <div class="field-row">
-          <div class="field">
-            <label for="mSymbol">Symbol</label>
-            <input class="input" id="mSymbol" required placeholder="SKYNET" />
-          </div>
-          <div class="field">
-            <label for="mBins">Bins (1-15)</label>
-            <input class="input" id="mBins" type="number" min="1" max="15" value="1" required />
-          </div>
+          <div class="field"><label for="sMinMc">Min Market Cap ($)</label><input class="input" id="sMinMc" type="number" step="50000" /></div>
+          <div class="field"><label for="sMinVol1h">Min Vol 1h ($)</label><input class="input" id="sMinVol1h" type="number" step="1000" /></div>
         </div>
         <div class="field-row">
-          <div class="field">
-            <label for="mSol">Start Liquidity (SOL)</label>
-            <input class="input" id="mSol" type="number" step="0.05" min="0.01" value="0.5" required />
-          </div>
-          <div class="field">
-            <label for="mDelay">Anti-Whipsaw Delay (sec)</label>
-            <input class="input" id="mDelay" type="number" min="0" max="120" value="8" />
-          </div>
+          <div class="field"><label for="fBins">Default Bins</label><input class="input" id="fBins" type="number" min="1" max="15" /></div>
+          <div class="field"><label for="fStartSol">Default Start SOL</label><input class="input" id="fStartSol" type="number" step="0.05" min="0.01" /></div>
         </div>
         <div class="field-row">
-          <div class="field">
-            <label for="mTp">Take Profit (%)</label>
-            <input class="input" id="mTp" type="number" step="1" value="20" />
-          </div>
-          <div class="field">
-            <label for="mSl">Stop Loss (%)</label>
-            <input class="input" id="mSl" type="number" step="1" value="-10" />
-          </div>
+          <div class="field"><label for="fDelay">Anti-Whipsaw Delay (s)</label><input class="input" id="fDelay" type="number" min="0" max="120" /></div>
+          <div class="field"><label for="fDownCut">Max Down-Flips Cut</label><input class="input" id="fDownCut" type="number" min="1" max="20" /></div>
         </div>
         <div class="field-row">
-          <div class="field">
-            <label for="mTslTrig">Trailing Stop Trigger (%)</label>
-            <input class="input" id="mTslTrig" type="number" step="1" value="10" />
-          </div>
-          <div class="field">
-            <label for="mTslDrop">Trailing Stop Drop (%)</label>
-            <input class="input" id="mTslDrop" type="number" step="1" value="5" />
-          </div>
+          <div class="field"><label for="fJupSlip">Close Jupiter Slip (%)</label><input class="input" id="fJupSlip" type="number" step="0.5" /></div>
+          <div class="field"><label for="fPrio">Priority Fee (SOL)</label><input class="input" id="fPrio" type="number" step="0.00001" /></div>
         </div>
-        <label class="checkbox-label">
-          <input type="checkbox" id="mDryRun" checked />
-          Dry-Run / Paper Mode (recommended before live SOL)
-        </label>
-        <input type="hidden" id="mBinStep" value="100" />
-        <input type="hidden" id="mBaseFee" value="2.0" />
-        <input type="hidden" id="mMint" value="" />
-        <input type="hidden" id="mPrice" value="1" />
+        <label class="check-lbl"><input type="checkbox" id="fAutoEnabled" /> Enable Auto-Spawn (1 coin = 1 task, 24h cooldown)</label>
+        <label class="check-lbl"><input type="checkbox" id="fSellOnClose" /> Sell leftover tokens to SOL on Close (Jupiter)</label>
       </div>
       <div class="modal-foot">
-        <button type="button" class="btn" id="cancelCreateModal">Cancel</button>
-        <button type="submit" class="btn btn-primary">Start Farmer</button>
+        <button type="button" class="btn btn-danger" id="btnResetSettings">Reset Defaults</button>
+        <button type="submit" class="btn btn-primary">Save Settings</button>
       </div>
     </form>
   </dialog>
 
-  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
-  <script type="module" src="/app.js?v=1"></script>
+  <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
+  <script type="module" src="/app.js?v=2"></script>
 </body>
 </html>
