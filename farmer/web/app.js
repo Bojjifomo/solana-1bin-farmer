@@ -163,8 +163,14 @@ function renderRadar() {
     const sel = state.selectedPool === r.pool ? "selected" : "";
     const watched = state.watchlist.has(r.pool);
     const tierCls = r.tier === "A+" ? "badge-bid" : r.tier === "A" ? "badge-info" : r.tier === "B" ? "badge-ask" : "";
-    const ratioCls = r.fee_binstep_ratio >= 1.5 ? "pos" : r.fee_binstep_ratio < 1 ? "neg" : "";
+    const ratioCls = r.fee_binstep_ratio >= 2.0 ? "pos" : r.fee_binstep_ratio < 1.5 ? "neg" : "";
     const taxBadge = r.tax_pct > 0 ? `<span class="badge badge-ask">Tax ${r.tax_pct}%</span>` : "";
+    const monoBadge = r.has_cheaper_pool
+      ? `<span class="badge badge-danger">CHEAPER ${r.cheapest_sibling_fee_pct}%</span>`
+      : r.fee_binstep_ratio >= 1.8
+        ? `<span class="badge badge-bid">MONOPOLY</span>`
+        : "";
+    const setupLbl = r.entry_setup && r.entry_setup !== "NEUTRAL" ? ` · ${r.entry_setup.replace(/_/g, " ")}` : "";
     return `
       <tr class="${sel}" data-pool="${esc(r.pool)}">
         <td>
@@ -172,9 +178,9 @@ function renderRadar() {
             <button type="button" class="btn-ghost watch-btn ${watched ? "watched" : ""}" data-pool="${esc(r.pool)}" aria-label="Toggle watchlist">${watched ? "★" : "☆"}</button>
             <span>${esc(r.symbol)}/SOL</span>
             <span class="badge ${tierCls}">${esc(r.tier)} ${r.score}</span>
-            ${taxBadge}
+            ${monoBadge} ${taxBadge}
           </div>
-          <div class="pool-sub">${r.bin_step_bps} bps · ${r.base_fee_pct}% fee · MC ${fmtUsd(r.mcap_usd)}</div>
+          <div class="pool-sub">${r.bin_step_bps} bps · ${r.base_fee_pct}% fee · MC ${fmtUsd(r.mcap_usd)}${esc(setupLbl)}</div>
         </td>
         <td class="r ${ratioCls}">
           <strong>${Number(r.fee_binstep_ratio).toFixed(2)}x</strong>
@@ -256,11 +262,11 @@ function renderDetail() {
     </div>
 
     <div class="detail-grid">
-      <div><div class="kv-k">Fee / BinStep</div><div class="kv-v ${poolObj.fee_binstep_ratio >= 1.5 ? "pos" : ""}">${Number(poolObj.fee_binstep_ratio).toFixed(2)}x</div></div>
+      <div><div class="kv-k">Fee / BinStep</div><div class="kv-v ${poolObj.fee_binstep_ratio >= 2.0 ? "pos" : ""}">${Number(poolObj.fee_binstep_ratio).toFixed(2)}x</div></div>
       <div><div class="kv-k">Est. Yield / 1h</div><div class="kv-v pos">${Number(poolObj.est_yield_1h_pct).toFixed(1)}%</div></div>
       <div><div class="kv-k">Active Bin TVL</div><div class="kv-v">${fmtUsd(poolObj.est_active_bin_tvl_usd)}</div></div>
-      <div><div class="kv-k">Your Share</div><div class="kv-v">${Number(poolObj.your_share_pct).toFixed(1)}%</div></div>
-      <div><div class="kv-k">Crowding Ratio</div><div class="kv-v ${poolObj.crowding_ratio > 4 ? "warn" : ""}">${Number(poolObj.crowding_ratio).toFixed(2)}x</div></div>
+      <div><div class="kv-k">Fee Monopoly</div><div class="kv-v ${poolObj.has_cheaper_pool ? "neg" : "pos"}">${poolObj.has_cheaper_pool ? `NO (${poolObj.cheapest_sibling_fee_pct}%)` : "YES"}</div></div>
+      <div><div class="kv-k">Entry Setup</div><div class="kv-v ${poolObj.entry_setup === "FREEFALL" ? "neg" : "pos"}">${esc((poolObj.entry_setup || "NEUTRAL").replace(/_/g, " "))}</div></div>
       <div><div class="kv-k">Token-2022 Tax</div><div class="kv-v ${poolObj.tax_pct > 0 ? "warn" : "pos"}">${Number(poolObj.tax_pct || 0).toFixed(1)}%</div></div>
     </div>
 

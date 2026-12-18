@@ -70,9 +70,10 @@ class FarmerTask:
     rebalance_count: int = 0
     consecutive_down_flips: int = 0
     oor_since_ts: float | None = None
-    rebalance_delay_sec: int = 8
+    rebalance_delay_sec: int = 6
     min_oos_bins: int = 1
-    max_consecutive_down_flips: int = 6
+    max_consecutive_down_flips: int = 5
+    max_hold_hours: float | None = 4.0
 
     # Limits
     take_profit_pct: float | None = 20.0
@@ -385,6 +386,14 @@ class FarmerEngine:
             if should_close:
                 closed = self.close_task(task_id, reason=reason, cfg=cfg)
                 return {"action": "closed", "reason": reason, "task": closed.to_dict()}
+
+            # Anti-overhold exit (prevents 29h SKYNET-style giveback after hype fades)
+            if task.max_hold_hours is not None and task.max_hold_hours > 0:
+                held_h = (now - task.created_at) / 3600.0
+                if held_h >= task.max_hold_hours:
+                    reason = f"Max hold reached ({held_h:.1f}h >= {task.max_hold_hours:.1f}h)"
+                    closed = self.close_task(task_id, reason=reason, cfg=cfg)
+                    return {"action": "closed", "reason": reason, "task": closed.to_dict()}
 
             # 2) Check OOR condition for zero-swap ping-pong rebalance
             oor_dir = self._detect_oor(task)

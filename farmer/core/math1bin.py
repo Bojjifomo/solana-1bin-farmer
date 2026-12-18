@@ -55,6 +55,29 @@ def estimate_active_bin_tvl_usd(
     return max(250.0, pool_tvl_usd * 0.06)
 
 
+def classify_entry_setup(
+    *,
+    vol_5m_usd: float,
+    vol_1h_usd: float,
+    price_change_5m_pct: float,
+    price_change_1h_pct: float,
+) -> str:
+    """Classify chart/volume entry regime from the proven 1-bin playbook:
+      - PUMP_SPIKE: strong upward move + 5m volume acceleration
+      - POST_PUMP_SIDEWAYS: controlled chop/consolidation with sustained volume
+      - FREEFALL: sharp dump — avoid entry
+      - NEUTRAL: waiting for volume or tighter range
+    """
+    vol_accel = (vol_5m_usd * 12.0) / max(vol_1h_usd, 1.0)
+    if price_change_1h_pct <= -18.0 or price_change_5m_pct <= -6.0:
+        return "FREEFALL"
+    if price_change_1h_pct >= 8.0 and vol_accel >= 1.35:
+        return "PUMP_SPIKE"
+    if -8.0 <= price_change_1h_pct <= 20.0 and -3.0 <= price_change_5m_pct <= 4.0 and vol_5m_usd >= 1500:
+        return "POST_PUMP_SIDEWAYS"
+    return "NEUTRAL"
+
+
 def compute_1bin_metrics(
     *,
     base_fee_pct: float,
@@ -68,7 +91,9 @@ def compute_1bin_metrics(
     onchain_active_bin_sol_eq: float | None = None,
     crowding_ratio: float = 1.0,
     tax_pct: float = 0.0,
+    price_change_5m_pct: float = 0.0,
     price_change_1h_pct: float = 0.0,
+    has_cheaper_pool: bool = False,
 ) -> BinEdgeMetrics:
     ratio = fee_binstep_ratio(base_fee_pct, bin_step_bps)
     edge = ev_edge_per_cross_pct(base_fee_pct, bin_step_bps)
@@ -84,17 +109,17 @@ def compute_1bin_metrics(
     y5m = base_fee_pct * turn_5m
     y1h = base_fee_pct * turn_1h
 
-    # Composite 0..100 score emphasizing mathematical edge + active bin turnover + low crowding
+    # Composite 0..100 score emphasizing >=2.0x ratio + active bin turnover + fee monopoly
     score = 0.0
-    # 1) Fee / BinStep ratio (max 35 pts)
+    # 1) Fee / BinStep ratio (max 35 pts; 97-campaign study showed >=2.0x drives 80% of net profit)
     if ratio >= 2.0:
         score += 35.0
+    elif ratio >= 1.8:
+        score += 26.0
     elif ratio >= 1.5:
-        score += 28.0
-    elif ratio >= 1.0:
         score += 18.0
-    elif ratio >= 0.75:
-        score += 6.0
+    elif ratio >= 1.0:
+        score += 8.0
 
     # 2) Est. 1h Active-Bin Yield (max 35 pts)
     score += min(35.0, y1h * 2.8)
@@ -102,19 +127,27 @@ def compute_1bin_metrics(
     # 3) 5m Momentum / Fresh Activity (max 15 pts)
     score += min(15.0, y5m * 10.0)
 
-    # 4) Market Cap sweet spot $500k - $5M (max 10 pts)
-    if 500_000 <= mcap_usd <= 5_000_000:
+    # 4) Market Cap sweet spot ~$1M - $3M (optimal ~$2M) (max 10 pts)
+    if 800_000 <= mcap_usd <= 3_500_000:
         score += 10.0
-    elif 300_000 <= mcap_usd <= 15_000_000:
-        score += 5.0
+    elif 400_000 <= mcap_usd <= 10_000_000:
+        score += 6.0
 
-    # 5) Ping-pong / non-freefall bonus (max 5 pts)
-    if -12.0 <= price_change_1h_pct <= 25.0:
+    # 5) Entry regime bonus/penalty (max 5 pts)
+    setup = classify_entry_setup(
+        vol_5m_usd=vol_5m_usd,
+        vol_1h_usd=vol_1h_usd,
+        price_change_5m_pct=price_change_5m_pct,
+        price_change_1h_pct=price_change_1h_pct,
+    )
+    if setup in ("PUMP_SPIKE", "POST_PUMP_SIDEWAYS"):
         score += 5.0
-    elif price_change_1h_pct < -30.0:
-        score -= 12.0
+    elif setup == "FREEFALL":
+        score -= 18.0
 
-    # Penalties: crowding & high transfer tax (note: zero-swap avoids rebalance tax, only exit swap pays it)
+    # Penalties: competing lower-fee pool (breaks Jupiter routing monopoly!), crowding, high tax
+    if has_cheaper_pool:
+        score -= 25.0
     if crowding_ratio > 4.0:
         score -= min(18.0, (crowding_ratio - 4.0) * 4.0)
     if tax_pct >= 3.0:
@@ -123,11 +156,11 @@ def compute_1bin_metrics(
         score -= 3.0
 
     score = max(0.0, min(100.0, round(score, 1)))
-    if ratio >= 1.5 and score >= 78:
+    if ratio >= 2.0 and not has_cheaper_pool and score >= 75:
         tier = "A+"
-    elif ratio >= 1.0 and score >= 62:
+    elif ratio >= 1.5 and score >= 60:
         tier = "A"
-    elif ratio >= 0.9 and score >= 45:
+    elif ratio >= 1.0 and score >= 45:
         tier = "B"
     else:
         tier = "SKIP"

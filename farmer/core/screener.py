@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 from . import api, node_bridge
-from .math1bin import compute_1bin_metrics
+from .math1bin import classify_entry_setup, compute_1bin_metrics
 
 SOL_MINT = api.SOL_MINT
 
@@ -112,6 +112,7 @@ def evaluate_pool(
     dex: dict[str, Any] | None = None,
     rug: dict[str, Any] | None = None,
     onchain: dict[str, Any] | None = None,
+    siblings: list[dict[str, Any]] | None = None,
     start_sol: float = 1.0,
 ) -> dict[str, Any]:
     dex = dex or {}
@@ -131,11 +132,30 @@ def evaluate_pool(
     tax_pct = float(rug.get("tax_pct") or 0.0)
     is_2022 = bool(rug.get("is_token_2022"))
 
+    # Competing lower-fee pool check (Jupiter routes volume to cheaper liquid pools!)
+    cheaper_tvl_min = float(scfg.get("cheaper_pool_tvl_threshold_usd", 10_000))
+    my_fee = float(parsed["base_fee_pct"])
+    cheaper_sibs = [
+        s for s in (siblings or [])
+        if s["pool"] != parsed["pool"]
+        and float(s["base_fee_pct"]) < my_fee - 0.05
+        and float(s["tvl_usd"]) >= cheaper_tvl_min
+    ]
+    has_cheaper_pool = len(cheaper_sibs) > 0
+    cheapest_sibling_fee = min((float(s["base_fee_pct"]) for s in cheaper_sibs), default=None)
+
+    entry_setup = classify_entry_setup(
+        vol_5m_usd=vol_5m,
+        vol_1h_usd=vol_1h,
+        price_change_5m_pct=chg_5m,
+        price_change_1h_pct=chg_1h,
+    )
+
     onchain_sol_eq = onchain.get("activeBinSolEq") if onchain.get("ok") else None
     crowding = float(onchain.get("crowdingRatio") or 1.0) if onchain.get("ok") else 1.0
 
     m = compute_1bin_metrics(
-        base_fee_pct=float(parsed["base_fee_pct"]),
+        base_fee_pct=my_fee,
         bin_step_bps=int(parsed["bin_step_bps"]),
         pool_tvl_usd=tvl,
         vol_5m_usd=vol_5m,
@@ -146,15 +166,21 @@ def evaluate_pool(
         onchain_active_bin_sol_eq=onchain_sol_eq,
         crowding_ratio=crowding,
         tax_pct=tax_pct,
+        price_change_5m_pct=chg_5m,
         price_change_1h_pct=chg_1h,
+        has_cheaper_pool=has_cheaper_pool,
     )
 
-    # Hard gates check
+    # Hard gates check (grounded in 97-campaign wallet DNA)
     reasons: list[str] = []
-    if m.fee_binstep_ratio < float(scfg.get("min_fee_binstep_ratio", 1.0)):
-        reasons.append(f"ratio {m.fee_binstep_ratio:.2f}x < {scfg.get('min_fee_binstep_ratio', 1.0)}x")
-    if float(parsed["base_fee_pct"]) < float(scfg.get("min_base_fee_pct", 0.8)):
-        reasons.append(f"fee {parsed['base_fee_pct']:.2f}% low")
+    if m.fee_binstep_ratio < float(scfg.get("min_fee_binstep_ratio", 1.8)):
+        reasons.append(f"ratio {m.fee_binstep_ratio:.2f}x < {scfg.get('min_fee_binstep_ratio', 1.8)}x")
+    if scfg.get("require_fee_monopoly", True) and has_cheaper_pool:
+        reasons.append(f"cheaper pool ({cheapest_sibling_fee:.2f}%)")
+    if entry_setup == "FREEFALL":
+        reasons.append("freefall dump")
+    if my_fee < float(scfg.get("min_base_fee_pct", 1.0)):
+        reasons.append(f"fee {my_fee:.2f}% low")
     if int(parsed["bin_step_bps"]) > int(scfg.get("max_bin_step_bps", 150)):
         reasons.append(f"bin {parsed['bin_step_bps']}bps wide")
     if mcap > 0 and mcap < float(scfg.get("min_mcap_usd", 400_000)):
@@ -188,6 +214,10 @@ def evaluate_pool(
         "price_change_1h": round(chg_1h, 2),
         "tax_pct": tax_pct,
         "is_token_2022": is_2022,
+        "has_cheaper_pool": has_cheaper_pool,
+        "fee_monopoly": not has_cheaper_pool,
+        "cheapest_sibling_fee_pct": cheapest_sibling_fee,
+        "entry_setup": entry_setup,
         "onchain_verified": bool(onchain.get("ok")),
         "active_bin_id": onchain.get("activeBinId"),
         "fee_binstep_ratio": m.fee_binstep_ratio,
@@ -307,13 +337,22 @@ class ActiveBinScreener:
                 self.source = "fallback-sample"
 
         parsed_list = [parse_meteora_pool(r) for r in raw_pools if r.get("address")]
+        by_mint: dict[str, list[dict[str, Any]]] = {}
+        for p in parsed_list:
+            by_mint.setdefault(p["token_mint"], []).append(p)
         if self.source == "live-meteora":
             dex_map = api.dexscreener_tokens([p["token_mint"] for p in parsed_list])
 
         # First-pass evaluation to rank candidates before optional on-chain active-bin & rugcheck inspection
         prelim: list[dict[str, Any]] = []
         for p in parsed_list:
-            row = evaluate_pool(p, cfg, dex=dex_map.get(p["token_mint"]), start_sol=start_sol)
+            row = evaluate_pool(
+                p,
+                cfg,
+                dex=dex_map.get(p["token_mint"]),
+                siblings=by_mint.get(p["token_mint"]),
+                start_sol=start_sol,
+            )
             prelim.append(row)
 
         prelim.sort(key=lambda r: (r["passes_gates"], r["score"], r["est_yield_1h_pct"]), reverse=True)
@@ -332,6 +371,7 @@ class ActiveBinScreener:
                     dex=dex_map.get(row["token_mint"]),
                     rug=rug,
                     onchain=onchain,
+                    siblings=by_mint.get(row["token_mint"]),
                     start_sol=start_sol,
                 )
             prelim.sort(key=lambda r: (r["passes_gates"], r["score"], r["est_yield_1h_pct"]), reverse=True)

@@ -109,6 +109,36 @@ class TestScreener(unittest.TestCase):
             etchy = next(p for p in pools if p["symbol"] == "ETCHY")
             self.assertFalse(etchy["passes_gates"])
 
+    def test_competing_cheaper_pool_fails_monopoly_gate(self):
+        import tempfile
+        from pathlib import Path
+        from farmer.core.math1bin import classify_entry_setup
+
+        self.assertEqual(
+            classify_entry_setup(vol_5m_usd=9000, vol_1h_usd=40000, price_change_5m_pct=2.0, price_change_1h_pct=15.0),
+            "PUMP_SPIKE",
+        )
+        self.assertEqual(
+            classify_entry_setup(vol_5m_usd=4000, vol_1h_usd=35000, price_change_5m_pct=0.5, price_change_1h_pct=4.0),
+            "POST_PUMP_SIDEWAYS",
+        )
+        self.assertEqual(
+            classify_entry_setup(vol_5m_usd=4000, vol_1h_usd=35000, price_change_5m_pct=-8.0, price_change_1h_pct=-22.0),
+            "FREEFALL",
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = SettingsStore(Path(td)).load()
+            skynet = parse_meteora_pool(sample_offline_pools()[0])
+            cheaper_sibling = {**skynet, "pool": "CheaperPool999", "base_fee_pct": 0.5, "tvl_usd": 25_000.0}
+            row_mono = evaluate_pool(skynet, cfg, siblings=[skynet])
+            row_comp = evaluate_pool(skynet, cfg, siblings=[skynet, cheaper_sibling])
+            self.assertTrue(row_mono["fee_monopoly"])
+            self.assertTrue(row_mono["passes_gates"])
+            self.assertFalse(row_comp["fee_monopoly"])
+            self.assertFalse(row_comp["passes_gates"])
+            self.assertLess(row_comp["score"], row_mono["score"])
+
 
 if __name__ == "__main__":
     unittest.main()
