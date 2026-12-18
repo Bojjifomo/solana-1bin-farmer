@@ -34,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd")
 
     web_p = sub.add_parser("web", help="Run the 1-Bin Farmer web dashboard & daemon")
-    web_p.add_argument("--host", default=os.environ.get("FARMER_HOST", "127.0.0.1"))
+    web_p.add_argument("--host", default=os.environ.get("FARMER_HOST", "0.0.0.0"))
     web_p.add_argument("--port", type=int, default=int(os.environ.get("FARMER_PORT", "8877")))
     web_p.add_argument("--data-dir", default=str(ROOT_DIR / "data"))
 
@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         return 0
 
-    host = getattr(args, "host", os.environ.get("FARMER_HOST", "127.0.0.1"))
+    host = getattr(args, "host", os.environ.get("FARMER_HOST", "0.0.0.0"))
     port = getattr(args, "port", int(os.environ.get("FARMER_PORT", "8877")))
     data_dir = Path(getattr(args, "data_dir", str(ROOT_DIR / "data")))
 
