@@ -38,7 +38,8 @@ class TestMath1Bin(unittest.TestCase):
             mcap_usd=2_100_000,
             start_sol=1.0,
             sol_price_usd=150.0,
-            onchain_active_bin_sol_eq=32.5,  # ~$4,875 active bin
+            onchain_active_bin_sol_eq=32.5,
+            onchain_near3_sol_eq=45.0,  # ~$6,750 near-bin ±3 TVL
         )
         self.assertEqual(m.fee_binstep_ratio, 2.0)
         self.assertGreater(m.est_yield_1h_pct, 7.0)

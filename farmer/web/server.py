@@ -291,6 +291,40 @@ def make_handler(runtime: AppRuntime):
                 self._send_json({"ok": True, "feed": runtime.feed})
                 return
 
+            if path.startswith("/api/pool/") and path.endswith("/depth"):
+                pool_addr = path.split("/")[3]
+                row = next((r for r in runtime.screener.last_rows if r["pool"] == pool_addr), None)
+                offline = os.environ.get("FARMER_OFFLINE") == "1"
+                onchain = {}
+                ta_info = {}
+                if not offline:
+                    exec_ok, _ = node_bridge.executor_ready()
+                    if exec_ok:
+                        onchain = node_bridge.inspect_active_bin(pool_addr, radius=5)
+                    from ..core import ta as ta_mod
+                    ta_info = ta_mod.analyze_pool(pool_addr)
+                bins_out = onchain.get("bins") if onchain.get("ok") else (row.get("bins_depth") if row else [])
+                self._send_json(
+                    {
+                        "ok": True,
+                        "pool": pool_addr,
+                        "onchain_verified": bool(onchain.get("ok")),
+                        "near_bin3_sol_eq": onchain.get("nearBin3SolEq"),
+                        "near_bin5_sol_eq": onchain.get("nearBin5SolEq"),
+                        "bins": bins_out,
+                        "ta": ta_info or (
+                            {
+                                "ta_signal": row.get("ta_signal", "NEUTRAL"),
+                                "ta_pass": row.get("ta_pass", False),
+                                "ta_summary": row.get("ta_summary", ""),
+                            }
+                            if row
+                            else {}
+                        ),
+                    }
+                )
+                return
+
             self._serve_static(path)
 
         def do_POST(self) -> None:  # noqa: N802

@@ -65,6 +65,21 @@ def get_pool(address: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def get_ohlcv(address: str, timeframe: str = "5m", hours: int = 4) -> list[dict]:
+    """Fetch recent OHLCV candles for a Meteora DLMM pool (stdlib-only, fail-open)."""
+    end_ts = int(time.time())
+    start_ts = end_ts - max(1, int(hours)) * 3600
+    params = urllib.parse.urlencode(
+        {"timeframe": timeframe, "start_time": start_ts, "end_time": end_ts}
+    )
+    try:
+        data = http_json(f"{METEORA_BASE}/pools/{address}/ohlcv?{params}", timeout=10.0, retries=1)
+        rows = data.get("data", []) if isinstance(data, dict) else []
+        return sorted(rows, key=lambda r: int(r.get("timestamp") or 0))
+    except Exception:
+        return []
+
+
 def dexscreener_tokens(mints: list[str]) -> dict[str, dict]:
     """Batch-fetch token market cap, age, and aggregated DEX volume from DexScreener (up to 30 per call)."""
     out: dict[str, dict] = {}

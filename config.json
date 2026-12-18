@@ -48,7 +48,9 @@
   },
   "alerts": {
     "telegram_enabled": true,
-    "min_alert_score": 70,
+    "min_alert_score": 72,
+    "max_il_breakeven_min": 15.0,
+    "require_ta_pass": true,
     "cooldown_minutes": 30
   }
 }

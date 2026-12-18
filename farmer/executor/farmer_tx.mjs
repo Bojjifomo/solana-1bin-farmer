@@ -216,7 +216,7 @@ async function main() {
   if (!pool) fail("--pool is required");
 
   if (action === "inspect_active_bin") {
-    const radius = Math.max(1, Math.min(5, Number(arg("radius", "3"))));
+    const radius = Math.max(1, Math.min(8, Number(arg("radius", "5"))));
     const data = await withReadConnection(async conn => {
       const dlmm = await DLMM.create(conn, new PublicKey(pool));
       const lb = dlmm.lbPair;
@@ -225,7 +225,9 @@ async function main() {
       const around = await dlmm.getBinsAroundActiveBin(radius, radius);
       const xDec = Number(dlmm.tokenX.mint.decimals ?? 9);
       const yDec = Number(dlmm.tokenY.mint.decimals ?? 9);
+      const activeId = Number(active.binId);
       const binsOut = (around?.bins || []).map(b => {
+        const bid = Number(b.binId);
         const xUi = Number(b.xAmount?.toString?.() || "0") / (10 ** xDec);
         const yUi = Number(b.yAmount?.toString?.() || "0") / (10 ** yDec);
         const price = Number(b.pricePerToken || b.price || 0);
@@ -233,8 +235,9 @@ async function main() {
         const tokAmt = solIsX ? yUi : xUi;
         const tokInSol = solIsX ? (price > 0 ? tokAmt / price : 0) : tokAmt * price;
         return {
-          binId: Number(b.binId),
-          isActive: Number(b.binId) === Number(active.binId),
+          binId: bid,
+          offset: bid - activeId,
+          isActive: bid === activeId,
           solAmt,
           tokAmt,
           totalSolEq: solAmt + tokInSol,
@@ -246,16 +249,24 @@ async function main() {
       const avgNeighborSol = neighbors.length
         ? neighbors.reduce((a, b) => a + b.totalSolEq, 0) / neighbors.length
         : 0;
+      const nearBin3SolEq = binsOut
+        .filter(b => Math.abs(b.offset) <= 3)
+        .reduce((a, b) => a + b.totalSolEq, 0);
+      const nearBin5SolEq = binsOut
+        .filter(b => Math.abs(b.offset) <= 5)
+        .reduce((a, b) => a + b.totalSolEq, 0);
       return {
         pool,
         binStep: Number(lb.binStep),
-        activeBinId: Number(active.binId),
+        activeBinId: activeId,
         activePrice: Number(active.pricePerToken || active.price || 0),
         solIsX,
         tokenMint: (solIsX ? lb.tokenYMint : lb.tokenXMint).toBase58(),
         activeBinSolEq: activeRow ? activeRow.totalSolEq : 0,
         activeBinSol: activeRow ? activeRow.solAmt : 0,
         activeBinTok: activeRow ? activeRow.tokAmt : 0,
+        nearBin3SolEq,
+        nearBin5SolEq,
         avgNeighborSolEq: avgNeighborSol,
         crowdingRatio: avgNeighborSol > 0 && activeRow ? activeRow.totalSolEq / avgNeighborSol : 1.0,
         bins: binsOut,

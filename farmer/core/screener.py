@@ -5,7 +5,7 @@ import os
 import time
 from typing import Any
 
-from . import api, node_bridge
+from . import api, node_bridge, ta
 from .math1bin import classify_entry_setup, compute_1bin_metrics
 
 SOL_MINT = api.SOL_MINT
@@ -105,6 +105,26 @@ def classify_regime(rows: list[dict[str, Any]]) -> dict[str, str]:
     return {"yield": y_lbl, "activity": a_lbl, "trend": t_lbl}
 
 
+def _estimated_depth_bins(near5_tvl_usd: float, sol_price_usd: float) -> list[dict[str, Any]]:
+    """Build a realistic 11-bin (-5..+5) estimated depth curve when on-chain SDK inspection is unavailable."""
+    total_sol = max(3.0, near5_tvl_usd / max(1.0, sol_price_usd))
+    weights = [0.06, 0.08, 0.10, 0.11, 0.12, 0.14, 0.12, 0.10, 0.08, 0.05, 0.04]
+    out: list[dict[str, Any]] = []
+    for idx, off in enumerate(range(-5, 6)):
+        sol_eq = round(total_sol * weights[idx], 2)
+        out.append(
+            {
+                "binId": off,
+                "offset": off,
+                "isActive": off == 0,
+                "solAmt": sol_eq if off < 0 else (round(sol_eq * 0.5, 2) if off == 0 else 0.0),
+                "tokAmt": 0.0 if off < 0 else (round(sol_eq * 0.5, 2) if off == 0 else sol_eq),
+                "totalSolEq": sol_eq,
+            }
+        )
+    return out
+
+
 def evaluate_pool(
     parsed: dict[str, Any],
     cfg: dict[str, Any],
@@ -112,12 +132,14 @@ def evaluate_pool(
     dex: dict[str, Any] | None = None,
     rug: dict[str, Any] | None = None,
     onchain: dict[str, Any] | None = None,
+    ta_info: dict[str, Any] | None = None,
     siblings: list[dict[str, Any]] | None = None,
     start_sol: float = 1.0,
 ) -> dict[str, Any]:
     dex = dex or {}
     rug = rug or {}
     onchain = onchain or {}
+    ta_info = ta_info or {}
     scfg = cfg.get("screener") or {}
 
     mcap = float(dex.get("mcap_usd") or parsed.get("mcap_usd") or 0)
@@ -152,6 +174,8 @@ def evaluate_pool(
     )
 
     onchain_sol_eq = onchain.get("activeBinSolEq") if onchain.get("ok") else None
+    onchain_near3 = onchain.get("nearBin3SolEq") if onchain.get("ok") else None
+    onchain_near5 = onchain.get("nearBin5SolEq") if onchain.get("ok") else None
     crowding = float(onchain.get("crowdingRatio") or 1.0) if onchain.get("ok") else 1.0
 
     m = compute_1bin_metrics(
@@ -164,6 +188,8 @@ def evaluate_pool(
         start_sol=start_sol,
         sol_price_usd=sol_price,
         onchain_active_bin_sol_eq=onchain_sol_eq,
+        onchain_near3_sol_eq=onchain_near3,
+        onchain_near5_sol_eq=onchain_near5,
         crowding_ratio=crowding,
         tax_pct=tax_pct,
         price_change_5m_pct=chg_5m,
@@ -171,13 +197,18 @@ def evaluate_pool(
         has_cheaper_pool=has_cheaper_pool,
     )
 
-    # Hard gates check (grounded in 97-campaign wallet DNA)
+    bins_depth = onchain.get("bins") if (onchain.get("ok") and onchain.get("bins")) else _estimated_depth_bins(m.near_bin5_tvl_usd, sol_price)
+    ta_signal = ta_info.get("ta_signal") or entry_setup
+    ta_pass = bool(ta_info["ta_pass"]) if "ta_pass" in ta_info else (entry_setup in ("PUMP_SPIKE", "POST_PUMP_SIDEWAYS"))
+    ta_summary = ta_info.get("ta_summary") or entry_setup.replace("_", " ").title()
+
+    # Hard gates check (grounded in 97-campaign wallet DNA + Near-Bin IL Breakeven)
     reasons: list[str] = []
     if m.fee_binstep_ratio < float(scfg.get("min_fee_binstep_ratio", 1.8)):
         reasons.append(f"ratio {m.fee_binstep_ratio:.2f}x < {scfg.get('min_fee_binstep_ratio', 1.8)}x")
     if scfg.get("require_fee_monopoly", True) and has_cheaper_pool:
         reasons.append(f"cheaper pool ({cheapest_sibling_fee:.2f}%)")
-    if entry_setup == "FREEFALL":
+    if entry_setup == "FREEFALL" or ta_signal == "FREEFALL":
         reasons.append("freefall dump")
     if my_fee < float(scfg.get("min_base_fee_pct", 1.0)):
         reasons.append(f"fee {my_fee:.2f}% low")
@@ -218,15 +249,23 @@ def evaluate_pool(
         "fee_monopoly": not has_cheaper_pool,
         "cheapest_sibling_fee_pct": cheapest_sibling_fee,
         "entry_setup": entry_setup,
+        "ta_signal": ta_signal,
+        "ta_pass": ta_pass,
+        "ta_summary": ta_summary,
         "onchain_verified": bool(onchain.get("ok")),
         "active_bin_id": onchain.get("activeBinId"),
+        "bins_depth": bins_depth,
         "fee_binstep_ratio": m.fee_binstep_ratio,
         "ev_edge_pct_per_cross": m.ev_edge_pct_per_cross,
         "est_active_bin_tvl_usd": m.est_active_bin_tvl_usd,
+        "near_bin3_tvl_usd": m.near_bin3_tvl_usd,
+        "near_bin5_tvl_usd": m.near_bin5_tvl_usd,
         "turnover_5m": m.turnover_5m,
         "turnover_1h": m.turnover_1h,
         "est_yield_5m_pct": m.est_yield_5m_pct,
         "est_yield_1h_pct": m.est_yield_1h_pct,
+        "il_breakeven_min": m.il_breakeven_min,
+        "il_breakeven_grade": m.il_breakeven_grade,
         "your_share_pct": m.your_share_pct,
         "crowding_ratio": m.crowding_ratio,
         "score": m.score,
@@ -357,13 +396,14 @@ class ActiveBinScreener:
 
         prelim.sort(key=lambda r: (r["passes_gates"], r["score"], r["est_yield_1h_pct"]), reverse=True)
 
-        # Enrich top N candidates with RugCheck (Token-2022 tax) and optional on-chain active bin TVL
+        # Enrich top N candidates with RugCheck (Token-2022 tax), TA (5m OHLCV), and ±5 bin on-chain depth
         if self.source == "live-meteora":
             top_n = int(scfg.get("inspect_top_n") or 6)
             exec_ok, _ = node_bridge.executor_ready()
             for idx, row in enumerate(prelim[:top_n]):
                 rug = api.rugcheck_summary(row["token_mint"])
-                onchain = node_bridge.inspect_active_bin(row["pool"]) if (inspect_onchain and exec_ok) else {}
+                ta_info = ta.analyze_pool(row["pool"], timeframe="5m")
+                onchain = node_bridge.inspect_active_bin(row["pool"], radius=5) if (inspect_onchain and exec_ok) else {}
                 parsed = next(p for p in parsed_list if p["pool"] == row["pool"])
                 prelim[idx] = evaluate_pool(
                     parsed,
@@ -371,6 +411,7 @@ class ActiveBinScreener:
                     dex=dex_map.get(row["token_mint"]),
                     rug=rug,
                     onchain=onchain,
+                    ta_info=ta_info,
                     siblings=by_mint.get(row["token_mint"]),
                     start_sol=start_sol,
                 )
@@ -391,12 +432,18 @@ class ActiveBinScreener:
         acfg = cfg.get("alerts") or {}
         if not acfg.get("telegram_enabled", True):
             return []
-        min_score = float(acfg.get("min_alert_score") or 70)
+        min_score = float(acfg.get("min_alert_score") or 72)
+        max_il_min = float(acfg.get("max_il_breakeven_min") or 15.0)
+        require_ta = bool(acfg.get("require_ta_pass", True))
         cooldown_sec = float(acfg.get("cooldown_minutes") or 30) * 60.0
         now = time.time()
         due: list[dict[str, Any]] = []
         for row in self.last_rows:
             if not row.get("passes_gates") or float(row.get("score") or 0) < min_score:
+                continue
+            if float(row.get("il_breakeven_min") or 999.0) > max_il_min:
+                continue
+            if require_ta and not row.get("ta_pass", False):
                 continue
             pool = row["pool"]
             if now - self._alert_sent_at.get(pool, 0.0) >= cooldown_sec:

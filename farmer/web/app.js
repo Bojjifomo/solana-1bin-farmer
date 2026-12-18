@@ -187,16 +187,16 @@ function renderRadar() {
           <div class="pool-sub">edge ${fmtPct(r.ev_edge_pct_per_cross, true)}</div>
         </td>
         <td class="r">
-          <strong>${fmtUsd(r.est_active_bin_tvl_usd)}</strong>
-          <div class="pool-sub">TVL ${fmtUsd(r.tvl_usd)}</div>
+          <strong>${fmtUsd(r.near_bin3_tvl_usd ?? r.est_active_bin_tvl_usd)}</strong>
+          <div class="pool-sub">share ${Number(r.your_share_pct || 0).toFixed(1)}% · TVL ${fmtUsd(r.tvl_usd)}</div>
         </td>
         <td class="r">
           <strong>${fmtUsd(r[volKey])}</strong>
           <div class="pool-sub">${Number(r[vtKey] || 0).toFixed(1)}% V/T</div>
         </td>
         <td class="r">
-          <strong class="${r.est_yield_1h_pct >= 5 ? "pos" : ""}">${Number(r.est_yield_1h_pct).toFixed(1)}%/h</strong>
-          <div class="pool-sub">${fmtUsd(r[feeKey])} fee (${w})</div>
+          <strong class="${r.il_breakeven_grade === "FAST" ? "pos" : r.il_breakeven_grade === "MOD" ? "warn" : "neg"}">${Number(r.il_breakeven_min || 999).toFixed(1)}m ${esc(r.il_breakeven_grade || "")}</strong>
+          <div class="pool-sub">${Number(r.est_yield_1h_pct).toFixed(1)}%/h · ${fmtUsd(r[feeKey])}</div>
         </td>
         <td class="r">
           <button type="button" class="btn btn-primary quick-farm-btn" data-pool="${esc(r.pool)}">1-Bin</button>
@@ -210,9 +210,9 @@ function renderRadar() {
         <tr>
           <th>POOL<small>tier · bin step · fee · mc</small></th>
           <th class="r">RATIO<small>fee/step · EV</small></th>
-          <th class="r">ACTIVE BIN<small>active · pool TVL</small></th>
+          <th class="r">NEAR ±3 TVL<small>your share · pool TVL</small></th>
           <th class="r">VOL ${w.toUpperCase()}<small>vol / TVL %</small></th>
-          <th class="r">YIELD 1H<small>fees ${w}</small></th>
+          <th class="r">IL COVER<small>yield 1h · fees ${w}</small></th>
           <th class="r">OPEN<small>drawer</small></th>
         </tr>
       </thead>
@@ -238,6 +238,24 @@ function renderRadar() {
   }
 }
 
+function renderDepthSvg(bins) {
+  if (!bins || !bins.length) return "";
+  const maxSol = Math.max(...bins.map(b => Number(b.totalSolEq || 0)), 0.1);
+  const w = 100 / bins.length;
+  const rects = bins.map((b, i) => {
+    const val = Number(b.totalSolEq || 0);
+    const h = Math.max(4, (val / maxSol) * 58);
+    const x = (i * w + 1).toFixed(1);
+    const rw = Math.max(2, w - 2).toFixed(1);
+    const y = (64 - h).toFixed(1);
+    const off = Number(b.offset ?? (i - Math.floor(bins.length / 2)));
+    const fill = b.isActive ? "var(--text)" : off < 0 ? "var(--green)" : "var(--yellow)";
+    const label = `Bin ${off >= 0 ? "+" : ""}${off}: ${val.toFixed(2)} SOL${b.isActive ? " (Active)" : ""}`;
+    return `<rect x="${x}" y="${y}" width="${rw}" height="${h.toFixed(1)}" rx="1.2" fill="${fill}"><title>${esc(label)}</title></rect>`;
+  }).join("");
+  return `<svg class="depth-svg" viewBox="0 0 100 66" preserveAspectRatio="none" aria-label="Near-bin liquidity depth">${rects}</svg>`;
+}
+
 function renderDetail() {
   const pane = $("#detailPane");
   const poolObj = (state.screener?.pools || []).find(p => p.pool === state.selectedPool) || (state.screener?.pools || [])[0];
@@ -251,6 +269,7 @@ function renderDetail() {
   const bins = fcfg.default_bins ?? 1;
   const startSol = fcfg.default_start_sol ?? 0.5;
   const rangePct = (((1 + poolObj.bin_step_bps / 10000) ** bins - 1) * 100).toFixed(2);
+  const ilCls = poolObj.il_breakeven_grade === "FAST" ? "pos" : poolObj.il_breakeven_grade === "MOD" ? "warn" : "neg";
 
   pane.innerHTML = `
     <div class="detail-head">
@@ -261,12 +280,21 @@ function renderDetail() {
       <span class="badge ${poolObj.tier === "A+" ? "badge-bid" : "badge-info"}">${esc(poolObj.tier)} · ${poolObj.score}</span>
     </div>
 
+    <div class="depth-box">
+      <div class="depth-head">
+        <span class="kv-k">Bin Depth (±5 bins · ${poolObj.onchain_verified ? "On-Chain" : "Est."})</span>
+        <span class="muted mono">±3: ${fmtUsd(poolObj.near_bin3_tvl_usd)}</span>
+      </div>
+      ${renderDepthSvg(poolObj.bins_depth || [])}
+      <div class="depth-axis"><span>-5 (SOL ↓)</span><span>ACTIVE</span><span>+5 (TOK ↑)</span></div>
+    </div>
+
     <div class="detail-grid">
       <div><div class="kv-k">Fee / BinStep</div><div class="kv-v ${poolObj.fee_binstep_ratio >= 2.0 ? "pos" : ""}">${Number(poolObj.fee_binstep_ratio).toFixed(2)}x</div></div>
-      <div><div class="kv-k">Est. Yield / 1h</div><div class="kv-v pos">${Number(poolObj.est_yield_1h_pct).toFixed(1)}%</div></div>
-      <div><div class="kv-k">Active Bin TVL</div><div class="kv-v">${fmtUsd(poolObj.est_active_bin_tvl_usd)}</div></div>
+      <div><div class="kv-k">IL Breakeven</div><div class="kv-v ${ilCls}">${Number(poolObj.il_breakeven_min || 999).toFixed(1)}m (${esc(poolObj.il_breakeven_grade || "--")})</div></div>
+      <div><div class="kv-k">Est. Yield / 1h</div><div class="kv-v pos">${Number(poolObj.est_yield_1h_pct).toFixed(1)}% <span class="muted">(${Number(poolObj.your_share_pct || 0).toFixed(1)}% sh)</span></div></div>
       <div><div class="kv-k">Fee Monopoly</div><div class="kv-v ${poolObj.has_cheaper_pool ? "neg" : "pos"}">${poolObj.has_cheaper_pool ? `NO (${poolObj.cheapest_sibling_fee_pct}%)` : "YES"}</div></div>
-      <div><div class="kv-k">Entry Setup</div><div class="kv-v ${poolObj.entry_setup === "FREEFALL" ? "neg" : "pos"}">${esc((poolObj.entry_setup || "NEUTRAL").replace(/_/g, " "))}</div></div>
+      <div><div class="kv-k">TA Signal</div><div class="kv-v ${poolObj.ta_pass ? "pos" : poolObj.ta_signal === "FREEFALL" ? "neg" : ""}">${esc((poolObj.ta_signal || "NEUTRAL").replace(/_/g, " "))}</div></div>
       <div><div class="kv-k">Token-2022 Tax</div><div class="kv-v ${poolObj.tax_pct > 0 ? "warn" : "pos"}">${Number(poolObj.tax_pct || 0).toFixed(1)}%</div></div>
     </div>
 
