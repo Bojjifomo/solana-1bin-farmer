@@ -89,11 +89,13 @@ function countingFetch(url) {
       stats.byHost[host] = (stats.byHost[host] || 0) + 1;
       stats.byMethod[m] = (stats.byMethod[m] || 0) + 1;
     }
+    // Never apply transport retries to a submission.
+    if (methods.includes("sendTransaction")) return fetch(input, init);
     return resilientFetch(input, init);
   };
 }
 
-const make = url => new (getConnectionCtor())(url, { commitment: "confirmed", fetch: countingFetch(url) });
+const make = url => new (getConnectionCtor())(url, { commitment: "confirmed", disableRetryOnRateLimit: true, fetch: countingFetch(url) });
 
 export function keyedUrl() {
   if (process.env.SOLANA_RPC_URL) return process.env.SOLANA_RPC_URL.trim();
@@ -117,3 +119,58 @@ export async function withReadConnection(fn) {
 
 export const rpcStats = () => stats;
 export const connectionFor = url => make(url);
+
+// One file per operation. Store only public identifiers and accounting data.
+// Exclusive creation prevents reusing an intent even after a process crash.
+import { openSync, writeSync, fsyncSync, closeSync } from "node:fs";
+
+export function beginIntent(path, intent) {
+  const fd = openSync(path, "wx", 0o600);
+  const record = event => {
+    writeSync(fd, JSON.stringify({ ...event, ts: Date.now() }) + "\n");
+    fsyncSync(fd);
+  };
+  record({ state: "started", ...intent });
+  return { record, close: () => closeSync(fd) };
+}
+
+export async function reconcile(connection, sig, lastValidBlockHeight, attempts = 10) {
+  for (let i = 0; i < attempts; i++) {
+    if (i) await sleep(600);
+    const [status, height] = await Promise.allSettled([
+      connection.getSignatureStatuses([sig], { searchTransactionHistory: true }),
+      connection.getBlockHeight("confirmed"),
+    ]);
+    const s = status.value?.value?.[0];
+    if (["confirmed", "finalized"].includes(s?.confirmationStatus)) {
+      const tx = await connection.getParsedTransaction(sig, {
+        commitment: "confirmed", maxSupportedTransactionVersion: 0,
+      });
+      if (tx?.meta && tx.transaction.signatures[0] === sig) return tx;
+    }
+    // Expiration alone cannot disprove a landing before expiry.
+    if (!s && height.value > lastValidBlockHeight) break;
+  }
+  throw new Error("confirmation_unknown");
+}
+
+export async function submitOnce(connection, raw, signed, record, attempts) {
+  const { sig, lastValidBlockHeight } = signed;
+  if (!sig || !Number.isSafeInteger(lastValidBlockHeight)) throw new Error("Missing signature/expiry");
+  record({ ...signed, state: "signed" });
+  try {
+    await connection.sendRawTransaction(raw, { skipPreflight: false, maxRetries: 0 });
+  } catch {
+    // Even a lost send response must be resolved using the locally derived signature.
+  }
+  let tx;
+  try {
+    tx = await reconcile(connection, sig, lastValidBlockHeight, attempts);
+  } catch {
+    record({ sig, state: "confirmation_unknown" });
+    throw new Error("confirmation_unknown");
+  }
+  record({ sig, state: tx.meta.err ? "failed" : "confirmed", feeLamports: tx.meta.fee, slot: tx.slot });
+  if (tx.meta.err) throw new Error("Transaction failed");
+  return tx;
+}

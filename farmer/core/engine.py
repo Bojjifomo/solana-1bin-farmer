@@ -15,6 +15,8 @@ Core lifecycle matching the proven single-sided ping-pong model:
 from __future__ import annotations
 
 import json
+import os
+from functools import wraps
 import math
 import threading
 import time
@@ -23,7 +25,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import journal, node_bridge, notify
+from . import api, journal, node_bridge, notify
 from .math1bin import compute_range_pct, evaluate_limits
 
 
@@ -50,6 +52,7 @@ class FarmerTask:
     lower_bin_id: int = -1
     upper_bin_id: int = -1
     entry_price: float = 1.0
+    entry_bin_id: int = 0
     current_price: float = 1.0
     token_delta_pct: float = 0.0
 
@@ -58,6 +61,7 @@ class FarmerTask:
     principal_tok: float = 0.0
     pending_sol: float = 0.0
     pending_tok: float = 0.0
+    pending_token_raw: str = "0"
     pending_topup_sol: float = 0.0
     fees_earned_sol: float = 0.0
     tx_costs_sol: float = 0.0
@@ -81,6 +85,11 @@ class FarmerTask:
     trailing_stop_trigger_pct: float | None = 10.0
     trailing_stop_drop_pct: float | None = 5.0
 
+    rent_locked_sol: float = 0.0
+    operation_id: str = ""
+    reconciliation: list[dict[str, Any]] = field(default_factory=list)
+    paper_markout_sol: float = 0.0
+
     # Metadata & recent events
     created_at: int = field(default_factory=lambda: int(time.time()))
     updated_at: int = field(default_factory=lambda: int(time.time()))
@@ -102,7 +111,16 @@ class FarmerTask:
     def from_dict(cls, data: dict[str, Any]) -> "FarmerTask":
         allowed = {f for f in cls.__dataclass_fields__}
         clean = {k: v for k, v in data.items() if k in allowed}
+        clean.setdefault("entry_bin_id", clean.get("active_bin_id", 0))
         return cls(**clean)
+
+
+def serialized(fn):
+    @wraps(fn)
+    def call(self, *args, **kwargs):
+        with self._lock:
+            return fn(self, *args, **kwargs)
+    return call
 
 
 class FarmerEngine:
@@ -123,10 +141,12 @@ class FarmerEngine:
             payload = json.loads(self.state_path.read_text(encoding="utf-8"))
             for item in payload.get("tasks", []):
                 t = FarmerTask.from_dict(item)
+                if t.status == "requires_attention":
+                    self._read_receipts(t)
                 self.tasks[t.task_id] = t
             self._spawn_history = list(payload.get("spawn_history", []))
-        except Exception:
-            pass
+        except Exception as exc:
+            raise RuntimeError("Task state unreadable, reconcile before startup") from exc
 
     def _save(self) -> None:
         payload = {
@@ -134,7 +154,10 @@ class FarmerEngine:
             "spawn_history": self._spawn_history[-200:],
         }
         tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        with tmp.open("w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2, allow_nan=False)
+            stream.flush()
+            os.fsync(stream.fileno())
         tmp.replace(self.state_path)
 
     def list_tasks(self, include_closed: bool = False) -> list[dict[str, Any]]:
@@ -169,6 +192,84 @@ class FarmerEngine:
                 return False, f"re-entry cooldown ({cooldown_h:.0f}h)"
         return True, "ok"
 
+    def _read_receipts(self, task):
+        path = self.data_dir / "intents" / (task.operation_id + ".jsonl")
+        task.reconciliation = []
+        if path.exists():
+            for line in path.read_text().splitlines():
+                try:
+                    task.reconciliation.append(json.loads(line))
+                except ValueError:
+                    break  # A crash during append must leave the task blocked.
+
+    def _execute(self, task, args):
+        if task.status == "requires_attention":
+            raise ValueError("Reconcile the pending operation first")
+        if os.getenv("FARMER_OFFLINE") == "1" or os.getenv("FARMER_LIVE") != "1":
+            raise ValueError("Explicit FARMER_LIVE=1 required outside offline mode")
+        previous = task.status
+        task.operation_id = uuid.uuid4().hex
+        path = self.data_dir / "intents" / (task.operation_id + ".jsonl")
+        path.parent.mkdir(exist_ok=True)
+        task.status = "requires_attention"
+        task.last_error = "confirmation_unknown"
+        task.reconciliation = []
+        self.tasks[task.task_id] = task
+        self._save()  # Write ahead of the subprocess, including a brand new open.
+        try:
+            if args[1] in ("rebalance_to_ask", "close_task"):
+                if task.pending_tok and not int(task.pending_token_raw):
+                    raise ValueError("Missing prior receipt")
+                args.extend(["--carried-token-raw", task.pending_token_raw])
+            res = node_bridge.run_executor(args + ["--live", "--mint", task.token_mint,
+                                                   "--intent", str(path.resolve())])
+            self._read_receipts(task)
+            settled = [r for r in task.reconciliation if r["state"] == "settled"]
+            signed = [r["sig"] for r in task.reconciliation if r["state"] == "signed"]
+            if signed != [r["sig"] for r in settled] or len(signed) != len(set(signed)):
+                raise ValueError("Unresolved or repeated signature")
+            if args[1] != "open_bid":
+                closes = [r for r in settled if r["leg"] == "close"]
+                if not closes or res["closeSignatures"] != [r["sig"] for r in closes]:
+                    raise ValueError("Close signatures missing")
+                tokens = sum(int(r["tokenRaw"]) for r in closes)
+                if (tokens != int(res["receivedTokenRaw"]) or
+                        int(res["receivedSolRaw"]) != sum(int(r["solRaw"]) for r in closes)
+                        or not 0 <= int(res["tokenDecimals"]) <= 255):
+                    raise ValueError("Close receipt mismatch")
+                available = tokens + int(task.pending_token_raw)
+            if args[1] != "close_task":
+                int(res["minBinId"])
+                int(res["maxBinId"])
+                if settled[-1]["leg"] != "open" or res["signature"] != signed[-1]:
+                    raise ValueError("Open receipt mismatch")
+            if args[1] == "rebalance_to_ask":
+                if int(res["compoundedTokenRaw"]) != available or int(settled[-1]["tokenRaw"]) != -available:
+                    raise ValueError("Invalid token deposit")
+            if args[1] == "close_task":
+                float(res["swap"]["outSol"])
+                if "--sell-to-sol" in args and available:
+                    if (settled[-1]["leg"] != "swap" or int(settled[-1]["tokenRaw"]) != -available
+                            or res["swap"]["sig"] != signed[-1]):
+                        raise ValueError("Missing swap receipt")
+            if (not res.get("ok") or not settled or res.get("action") != args[1]
+                    or res.get("feeLamports") != sum(r["feeLamports"] for r in settled)
+                    or res.get("rentLamports") != sum(r["rentLamports"] for r in settled)
+                    or (args[1] != "close_task" and not res.get("position"))
+                    or (args[1] == "close_task" and not res.get("swap", {}).get("ok"))):
+                raise ValueError("Reconciliation required")
+        except Exception as exc:
+            self._read_receipts(task)
+            task.add_event("ATTENTION", "Check signatures and positions before any further action")
+            self._save()
+            raise RuntimeError("confirmation_unknown: reconciliation required") from exc
+        task.tx_costs_sol += res["feeLamports"] / 1e9
+        task.rent_locked_sol += res["rentLamports"] / 1e9
+        task.status = previous
+        task.last_error = ""
+        return res
+
+    @serialized
     def create_task(
         self,
         *,
@@ -188,7 +289,10 @@ class FarmerEngine:
         max_consecutive_down_flips: int = 6,
         cfg: dict[str, Any] | None = None,
     ) -> FarmerTask:
-        if start_sol < 0.01:
+        if any(t.status != "CLOSED" and (t.pool == pool or (token_mint and t.token_mint == token_mint))
+               for t in self.tasks.values()):
+            raise ValueError("Active or unresolved task already exists for mint/pool")
+        if not math.isfinite(start_sol) or start_sol < 0.01:
             raise ValueError("Start liquidity must be >= 0.01 SOL")
         n_bins = max(1, min(15, int(bins)))
         lim = limits or {}
@@ -211,6 +315,7 @@ class FarmerEngine:
             lower_bin_id=int(active_bin_id) - n_bins,
             upper_bin_id=int(active_bin_id) - 1,
             entry_price=price,
+            entry_bin_id=int(active_bin_id),
             current_price=price,
             principal_sol=round(float(start_sol), 6),
             liquidity_sol_eq=round(float(start_sol), 6),
@@ -224,8 +329,12 @@ class FarmerEngine:
         )
 
         if not task.dry_run:
+            if (os.getenv("FARMER_OFFLINE") == "1" or os.getenv("FARMER_LIVE") != "1"
+                    or not token_mint or not task.stop_loss_pct or not -100 < float(task.stop_loss_pct) < 0
+                    or not api.rugcheck_summary(token_mint).get("verified")):
+                raise ValueError("Live preflight refused: check mode, stop loss and mint risk")
             fcfg = (cfg or {}).get("farmer") or {}
-            res = node_bridge.run_executor(
+            res = self._execute(task,
                 [
                     "--action",
                     "open_bid",
@@ -241,16 +350,13 @@ class FarmerEngine:
                     str(fcfg.get("meteora_priority_fee_sol", 0.00001)),
                 ]
             )
-            if not res.get("ok"):
-                raise RuntimeError(res.get("error") or "Failed to open live 1-bin position")
             task.position_pubkey = res.get("position")
-            task.active_bin_id = int(res.get("activeBinId") or active_bin_id)
-            task.lower_bin_id = int(res.get("minBinId") or (task.active_bin_id - n_bins))
-            task.upper_bin_id = int(res.get("maxBinId") or (task.active_bin_id - 1))
+            task.active_bin_id = int(res.get("activeBinId", active_bin_id))
+            task.lower_bin_id = int(res["minBinId"])
+            task.upper_bin_id = int(res["maxBinId"])
             if res.get("activePrice"):
                 task.entry_price = float(res["activePrice"])
                 task.current_price = task.entry_price
-            task.tx_costs_sol += float(res.get("feeLamports") or 15000) / 1e9
             task.add_event("OPEN", f"Live BID opened {n_bins} bin(s) [{task.lower_bin_id}..{task.upper_bin_id}]")
         else:
             task.position_pubkey = f"PAPER-{tid}"
@@ -271,7 +377,7 @@ class FarmerEngine:
     def pause_task(self, task_id: str) -> FarmerTask:
         with self._lock:
             task = self.tasks.get(task_id)
-            if not task or task.status == "CLOSED":
+            if not task or task.status in ("CLOSED", "requires_attention"):
                 raise KeyError("Active task not found")
             task.status = "STOPPED"
             task.oor_since_ts = None
@@ -283,7 +389,7 @@ class FarmerEngine:
     def resume_task(self, task_id: str) -> FarmerTask:
         with self._lock:
             task = self.tasks.get(task_id)
-            if not task or task.status == "CLOSED":
+            if not task or task.status in ("CLOSED", "requires_attention"):
                 raise KeyError("Task not found")
             task.status = "RUNNING"
             task.updated_at = int(time.time())
@@ -294,7 +400,7 @@ class FarmerEngine:
     def update_limits(self, task_id: str, limits: dict[str, Any]) -> FarmerTask:
         with self._lock:
             task = self.tasks.get(task_id)
-            if not task or task.status == "CLOSED":
+            if not task or task.status in ("CLOSED", "requires_attention"):
                 raise KeyError("Active task not found")
             for k in ("take_profit_pct", "stop_loss_pct", "trailing_stop_trigger_pct", "trailing_stop_drop_pct"):
                 if k in limits:
@@ -306,14 +412,14 @@ class FarmerEngine:
             return task
 
     def topup_sol(self, task_id: str, amount_sol: float) -> FarmerTask:
-        if amount_sol < 0.01:
+        if not math.isfinite(amount_sol) or amount_sol < 0.01:
             raise ValueError("Top-up must be >= 0.01 SOL")
         with self._lock:
             task = self.tasks.get(task_id)
-            if not task or task.status == "CLOSED":
+            if not task or task.status in ("CLOSED", "requires_attention"):
                 raise KeyError("Active task not found")
             task.initial_sol = round(task.initial_sol + amount_sol, 6)
-            if task.side == "BID_SOL":
+            if task.dry_run and task.side == "BID_SOL":
                 task.principal_sol = round(task.principal_sol + amount_sol, 6)
                 task.liquidity_sol_eq = round(task.liquidity_sol_eq + amount_sol, 6)
                 task.add_event("TOPUP", f"+{amount_sol:.3f} SOL added directly to BID position")
@@ -349,13 +455,15 @@ class FarmerEngine:
         new_price: float,
         now_ts: float | None = None,
         cfg: dict[str, Any] | None = None,
+        fill: dict[str, float] | None = None,
+        position: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Advance one task by one price/bin observation. Handles zero-swap ping-pong,
         dual-side fee stacking, anti-whipsaw confirmation, and TP/SL/TSL auto-close."""
         now = time.time() if now_ts is None else float(now_ts)
         with self._lock:
             task = self.tasks.get(task_id)
-            if not task or task.status == "CLOSED":
+            if not task or task.status in ("CLOSED", "requires_attention"):
                 return {"action": "none"}
 
             prev_bin = task.active_bin_id
@@ -366,7 +474,12 @@ class FarmerEngine:
 
             # In Dry-Run mode, simulate fee accrual & conversion when price traverses the bin range
             if task.dry_run:
-                self._simulate_bin_fill(task, prev_bin, int(new_active_bin_id))
+                self._simulate_bin_fill(task, prev_bin, int(new_active_bin_id), fill)
+            elif position and position.get("position") == task.position_pubkey:
+                task.principal_sol = position["solAmt"] + position["feeSol"]
+                task.principal_tok = position["tokAmt"] + position["feeTok"]
+            else:
+                return {"action": "await_position"}
 
             self._recompute_pnl(task)
 
@@ -444,32 +557,31 @@ class FarmerEngine:
                 return "RECENTER_ASK"
         return None
 
-    def _simulate_bin_fill(self, task: FarmerTask, prev_bin: int, new_bin: int) -> None:
-        """Deterministic paper-trade simulation of single-bin fill & fee capture."""
-        fee_rate = task.base_fee_pct / 100.0
-        if task.side == "BID_SOL":
-            # Price crossed down through our BID bins -> SOL converts to Token + earns fee
-            if new_bin <= task.lower_bin_id and task.principal_sol > 0:
-                avg_fill_price = task.current_price * (1.0 + (task.bin_step_bps * task.bins) / 20_000.0)
-                fee_sol = task.principal_sol * fee_rate
-                task.fees_earned_sol = round(task.fees_earned_sol + fee_sol, 6)
-                task.pending_sol = round(task.pending_sol + fee_sol, 6)
-                task.principal_tok = round(task.principal_tok + (task.principal_sol / max(avg_fill_price, 1e-12)), 8)
-                task.principal_sol = 0.0
-            elif prev_bin != new_bin and task.lower_bin_id <= new_bin <= task.upper_bin_id:
-                # Partial ping-pong inside bin earns half-fill fee
-                fee_sol = task.principal_sol * fee_rate * 0.45
-                task.fees_earned_sol = round(task.fees_earned_sol + fee_sol, 6)
-                task.pending_sol = round(task.pending_sol + fee_sol, 6)
+    def _simulate_bin_fill(self, task, prev_bin, new_bin, fill=None):
+        """Model conversion at the resting price. Only measured flow earns fees."""
+        bid = task.side == "BID_SOL"
+        if not (new_bin <= task.lower_bin_id and task.principal_sol > 0 if bid
+                else new_bin >= task.upper_bin_id and task.principal_tok > 0):
+            return
+        resting = (task.lower_bin_id + task.upper_bin_id) / 2
+        price = task.entry_price * (1 + task.bin_step_bps / 10000) ** (resting - task.entry_bin_id)
+        value = task.principal_sol if bid else task.principal_tok * price
+        if fill:
+            volume, share, loss = (float(fill[k]) for k in ("volume_sol", "share", "markout_bps"))
+            if all(math.isfinite(v) for v in (volume, share, loss)) and volume >= 0 and 0 < share <= 1 and loss >= 0:
+                owned = min(value, volume * share)
+                fee = owned * task.base_fee_pct / 100
+                task.fees_earned_sol += fee
+                # Only residual execution markout beyond the inventory price move.
+                penalty = owned * loss / 10000
+                task.paper_markout_sol += penalty
+                task.pending_sol += fee - penalty
+        if bid:
+            task.principal_tok += value / price
+            task.principal_sol = 0
         else:
-            # ASK_TOKEN: Price crossed up through our ASK bins -> Token converts back to SOL + earns fee
-            if new_bin >= task.upper_bin_id and task.principal_tok > 0:
-                avg_fill_price = task.current_price / (1.0 + (task.bin_step_bps * task.bins) / 20_000.0)
-                sol_out = task.principal_tok * avg_fill_price
-                fee_sol = sol_out * fee_rate
-                task.fees_earned_sol = round(task.fees_earned_sol + fee_sol, 6)
-                task.principal_sol = round(task.principal_sol + sol_out + fee_sol, 6)
-                task.principal_tok = 0.0
+            task.principal_sol += value
+            task.principal_tok = 0
 
     def _execute_rebalance(self, task: FarmerTask, direction: str, cfg: dict[str, Any] | None = None) -> str:
         fcfg = (cfg or {}).get("farmer") or {}
@@ -480,7 +592,7 @@ class FarmerEngine:
             if direction == "TO_ASK":
                 task.consecutive_down_flips += 1
             if not task.dry_run:
-                res = node_bridge.run_executor(
+                res = self._execute(task,
                     [
                         "--action",
                         "rebalance_to_ask",
@@ -496,14 +608,14 @@ class FarmerEngine:
                         str(fcfg.get("meteora_priority_fee_sol", 0.00001)),
                     ]
                 )
-                if not res.get("ok"):
-                    task.last_error = str(res.get("error") or "rebalance_to_ask failed")
-                    task.add_event("ERROR", task.last_error)
-                    return "error"
+                task.principal_sol = 0
+                task.pending_token_raw = "0"
+                task.pending_tok = 0
+                task.principal_tok = int(res["compoundedTokenRaw"]) / 10**res["tokenDecimals"]
+                task.pending_sol += int(res["receivedSolRaw"]) / 1e9
                 task.position_pubkey = res.get("position")
-                task.lower_bin_id = int(res.get("minBinId") or (task.active_bin_id + 1))
-                task.upper_bin_id = int(res.get("maxBinId") or (task.active_bin_id + n))
-                task.tx_costs_sol += float(res.get("feeLamports") or 30000) / 1e9
+                task.lower_bin_id = int(res["minBinId"])
+                task.upper_bin_id = int(res["maxBinId"])
             else:
                 # Stack any pending token fees into principal_tok
                 task.principal_tok = round(task.principal_tok + task.pending_tok, 8)
@@ -523,9 +635,9 @@ class FarmerEngine:
 
         # TO_BID or RECENTER_BID -> stack principal_sol + pending_sol + pending_topup_sol!
         task.consecutive_down_flips = 0
-        extra_sol = round(task.pending_sol + task.pending_topup_sol, 6)
+        extra_sol = task.pending_sol + task.pending_topup_sol
         if not task.dry_run:
-            res = node_bridge.run_executor(
+            res = self._execute(task,
                 [
                     "--action",
                     "rebalance_to_bid",
@@ -543,15 +655,13 @@ class FarmerEngine:
                     str(fcfg.get("meteora_priority_fee_sol", 0.00001)),
                 ]
             )
-            if not res.get("ok"):
-                task.last_error = str(res.get("error") or "rebalance_to_bid failed")
-                task.add_event("ERROR", task.last_error)
-                return "error"
             task.position_pubkey = res.get("position")
-            task.lower_bin_id = int(res.get("minBinId") or (task.active_bin_id - n))
-            task.upper_bin_id = int(res.get("maxBinId") or (task.active_bin_id - 1))
-            task.tx_costs_sol += float(res.get("feeLamports") or 30000) / 1e9
-            task.principal_sol = float(res.get("compoundedSol") or (task.principal_sol + extra_sol))
+            task.lower_bin_id = int(res["minBinId"])
+            task.upper_bin_id = int(res["maxBinId"])
+            task.principal_sol = float(res["compoundedSol"])
+            task.principal_tok = 0
+            task.pending_token_raw = str(int(task.pending_token_raw) + int(res["receivedTokenRaw"]))
+            task.pending_tok = int(task.pending_token_raw) / 10**res["tokenDecimals"]
             task.pending_sol = 0.0
             task.pending_topup_sol = 0.0
         else:
@@ -583,13 +693,17 @@ class FarmerEngine:
             task = self.tasks.get(task_id)
             if not task:
                 raise KeyError("Task not found")
+            if task.status == "requires_attention":
+                raise ValueError("Reconciliation required")
             if task.status == "CLOSED":
                 return task
 
             fcfg = (cfg or {}).get("farmer") or {}
             do_sell = fcfg.get("jupiter_sell_on_close", True) if sell_to_sol is None else bool(sell_to_sol)
 
-            if not task.dry_run and task.position_pubkey:
+            if not task.dry_run and not task.position_pubkey:
+                raise ValueError("Missing live position, reconciliation required")
+            if not task.dry_run:
                 args = [
                     "--action",
                     "close_task",
@@ -603,14 +717,19 @@ class FarmerEngine:
                     str(fcfg.get("jupiter_priority_fee_sol", 0.00001)),
                 ]
                 if do_sell:
-                    args.append("--sell-to-sol")
-                res = node_bridge.run_executor(args)
-                if not res.get("ok"):
-                    task.last_error = str(res.get("error") or "close_task failed")
-                    task.add_event("ERROR", task.last_error)
-                    self._save()
-                    raise RuntimeError(task.last_error)
-                task.tx_costs_sol += float(res.get("feeLamports") or 15000) / 1e9
+                    stop = float(task.stop_loss_pct or 0)
+                    if not -100 < stop < 0:
+                        raise ValueError("Set a valid max loss before selling")
+                    floor = (task.initial_sol * (1 + stop / 100) + task.tx_costs_sol
+                             - task.pending_sol - task.pending_topup_sol)
+                    args.extend(["--sell-to-sol", "--remaining-pct", str(max(0, min(-stop, task.pnl_pct - stop))),
+                                 "--floor-lamports", str(max(0, math.ceil(floor * 1e9)))])
+                res = self._execute(task, args)
+                task.principal_sol = int(res["receivedSolRaw"]) / 1e9 + res["swap"]["outSol"]
+                if do_sell:
+                    task.pending_tok = 0
+                    task.pending_token_raw = "0"
+                task.principal_tok = (0 if do_sell else int(res["receivedTokenRaw"]) / 10**res["tokenDecimals"])
             else:
                 task.tx_costs_sol = round(task.tx_costs_sol + 0.00002, 6)
 

@@ -62,7 +62,7 @@ class TestWebServer(unittest.TestCase):
         self.assertEqual(sim1["action"], "rebalanced_to_ask")
         _, sim2 = self._req(f"/api/tasks/{tid}/simulate", method="POST", payload={"direction": "pingpong"})
         self.assertEqual(sim2["action"], "rebalanced_to_bid")
-        self.assertGreater(sim2["task"]["fees_earned_sol"], 0.01)
+        self.assertEqual(sim2["task"]["fees_earned_sol"], 0)
 
         # Close task and verify journal
         _, closed = self._req(f"/api/tasks/{tid}/close", method="POST", payload={"reason": "API test"})
