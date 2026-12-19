@@ -88,6 +88,69 @@ class TestNearBinAndTA(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_trigger_abc_silent_and_hard_bans(self):
+        from farmer.core.ta import classify_entry_trigger
+
+        # Trigger A: Volume Ignition + First Pullback (MRNA-like)
+        a = classify_entry_trigger(
+            fee_binstep_ratio=2.0, base_fee_pct=2.0, has_cheaper_pool=False,
+            il_breakeven_min=5.0, vol_5m_usd=14_000, vol_spike_ratio=12.0,
+            chg_15m_pct=25.0, chg_1h_pct=33.0, from_high_pct=-9.5,
+            age_hours=1.5, ta_signal="PUMP_VOLUME", passes_gates=True,
+        )
+        self.assertEqual(a["entry_trigger"], "TRIGGER_A")
+        self.assertEqual(a["hard_bans"], [])
+
+        # Trigger B: Post-Pump Drop + High-Vol Bounce/Sideways (RTM-like)
+        b = classify_entry_trigger(
+            fee_binstep_ratio=2.0, base_fee_pct=2.0, has_cheaper_pool=False,
+            il_breakeven_min=6.0, vol_5m_usd=18_000, vol_spike_ratio=2.0,
+            chg_15m_pct=4.5, chg_1h_pct=8.0, from_high_pct=-35.0,
+            age_hours=2.0, ta_signal="POST_PUMP_SIDEWAYS", passes_gates=True,
+        )
+        self.assertEqual(b["entry_trigger"], "TRIGGER_B")
+        self.assertEqual(b["hard_bans"], [])
+
+        # Trigger C: Early 5% Monopoly (QUOTA / Pikku)
+        c = classify_entry_trigger(
+            fee_binstep_ratio=5.0, base_fee_pct=5.0, has_cheaper_pool=False,
+            il_breakeven_min=4.0, vol_5m_usd=3_000, vol_spike_ratio=1.2,
+            chg_15m_pct=3.5, chg_1h_pct=4.0, from_high_pct=-4.0,
+            age_hours=1.0, ta_signal="POST_PUMP_SIDEWAYS", passes_gates=True,
+        )
+        self.assertEqual(c["entry_trigger"], "TRIGGER_C")
+        self.assertEqual(c["hard_bans"], [])
+
+        # Silent NONE when nothing compelling (flat, low vol, no pullback)
+        none_res = classify_entry_trigger(
+            fee_binstep_ratio=2.0, base_fee_pct=2.0, has_cheaper_pool=False,
+            il_breakeven_min=8.0, vol_5m_usd=1_500, vol_spike_ratio=0.9,
+            chg_15m_pct=1.0, chg_1h_pct=2.0, from_high_pct=-1.0,
+            age_hours=3.0, ta_signal="NEUTRAL", passes_gates=True,
+        )
+        self.assertEqual(none_res["entry_trigger"], "NONE")
+        self.assertEqual(none_res["hard_bans"], [])
+
+        # Hard Ban #1: RED SPIKE DUMP (LEAN -0.43 trap)
+        ban_red = classify_entry_trigger(
+            fee_binstep_ratio=2.0, base_fee_pct=2.0, has_cheaper_pool=False,
+            il_breakeven_min=4.0, vol_5m_usd=10_000, vol_spike_ratio=50.0,
+            chg_15m_pct=-10.4, chg_1h_pct=-9.5, from_high_pct=-11.3,
+            age_hours=2.0, ta_signal="FREEFALL", passes_gates=False,
+        )
+        self.assertEqual(ban_red["entry_trigger"], "NONE")
+        self.assertTrue(any(x["code"] == "BAN_RED_SPIKE" for x in ban_red["hard_bans"]))
+
+        # Hard Ban #2: PARABOLIC NEW (<30m pool, thin vol)
+        ban_new = classify_entry_trigger(
+            fee_binstep_ratio=2.0, base_fee_pct=2.0, has_cheaper_pool=False,
+            il_breakeven_min=7.0, vol_5m_usd=4_000, vol_spike_ratio=5.0,
+            chg_15m_pct=85.0, chg_1h_pct=110.0, from_high_pct=-8.0,
+            age_hours=0.25, ta_signal="PUMP_VOLUME", passes_gates=True,
+        )
+        self.assertEqual(ban_new["entry_trigger"], "NONE")
+        self.assertTrue(any(x["code"] == "BAN_PARABOLIC_NEW" for x in ban_new["hard_bans"]))
+
 
 if __name__ == "__main__":
     unittest.main()

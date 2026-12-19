@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" />
   <link rel="stylesheet" href="/tokens.css?v=2" />
-  <link rel="stylesheet" href="/style.css?v=3" />
+  <link rel="stylesheet" href="/style.css?v=4" />
 </head>
 <body>
   <header class="top">
@@ -46,6 +46,7 @@
           <span class="title">ACTIVE-BIN RADAR</span>
           <div class="seg" id="modeSeg" role="group" aria-label="Pool filter mode">
             <button type="button" data-m="all" class="on">ALL</button>
+            <button type="button" data-m="triggers">TRIGGERS <span id="nTrig">0</span></button>
             <button type="button" data-m="pass">PASS</button>
             <button type="button" data-m="aplus">A+ ONLY</button>
             <button type="button" data-m="watch">WATCH <span id="nWatch">0</span></button>
@@ -213,6 +214,6 @@
   </dialog>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script type="module" src="/app.js?v=4"></script>
+  <script type="module" src="/app.js?v=5"></script>
 </body>
 </html>

@@ -108,6 +108,11 @@ function renderTopBar() {
     mChip.className = "chip paper";
   }
   $("#nWatch").textContent = String(state.watchlist.size);
+  const trigCount = (state.screener?.pools || []).filter(
+    r => r.entry_trigger && r.entry_trigger !== "NONE" && !(r.hard_bans || []).length
+  ).length;
+  const nTrig = $("#nTrig");
+  if (nTrig) nTrig.textContent = String(trigCount);
 }
 
 function filteredPools() {
@@ -115,11 +120,12 @@ function filteredPools() {
   const minRatio = Number($("#minRatioFilter").value || 0);
   const hideSkip = $("#hideSkip").checked;
   return (state.screener?.pools || []).filter(r => {
+    if (state.mode === "triggers" && (!r.entry_trigger || r.entry_trigger === "NONE" || (r.hard_bans || []).length)) return false;
     if (state.mode === "pass" && !r.passes_gates) return false;
     if (state.mode === "aplus" && r.tier !== "A+") return false;
     if (state.mode === "watch" && !state.watchlist.has(r.pool)) return false;
     if (hideSkip && r.tier === "SKIP") return false;
-    if (Number(r.fee_binstep_ratio || 0) < minRatio) return false;
+    if (state.mode !== "triggers" && Number(r.fee_binstep_ratio || 0) < minRatio) return false;
     if (q && !r.symbol.toLowerCase().includes(q) && !r.pool.toLowerCase().includes(q)) return false;
     return true;
   });
@@ -143,7 +149,10 @@ function renderRadar() {
   $("#scanMeta").textContent = `${rows.length} pools · ${state.screener?.source || "idle"} · ${ts}`;
 
   if (!rows.length) {
-    root.innerHTML = `<div class="state-box"><h3>No pools match filter</h3><p>Lower Min Ratio or switch to ALL mode.</p><button type="button" class="btn btn-primary" id="resetFilterBtn">Show All</button></div>`;
+    const emptyMsg = state.mode === "triggers"
+      ? "Belum ada Trigger A/B/C yang lolos syarat (Ratio >= 1.8x, Monopoly, IL <= 15m, bukan Larangan Keras). Tahan dulu, jangan maksa entry."
+      : "Lower Min Ratio or switch to ALL mode.";
+    root.innerHTML = `<div class="state-box"><h3>${state.mode === "triggers" ? "No active Trigger A/B/C" : "No pools match filter"}</h3><p>${esc(emptyMsg)}</p><button type="button" class="btn btn-primary" id="resetFilterBtn">Show All</button></div>`;
     $("#resetFilterBtn")?.addEventListener("click", () => {
       state.mode = "all";
       $("#minRatioFilter").value = "0";
@@ -165,12 +174,17 @@ function renderRadar() {
     const tierCls = r.tier === "A+" ? "badge-bid" : r.tier === "A" ? "badge-info" : r.tier === "B" ? "badge-ask" : "";
     const ratioCls = r.fee_binstep_ratio >= 2.0 ? "pos" : r.fee_binstep_ratio < 1.5 ? "neg" : "";
     const taxBadge = r.tax_pct > 0 ? `<span class="badge badge-ask">Tax ${r.tax_pct}%</span>` : "";
-    const monoBadge = r.has_cheaper_pool
-      ? `<span class="badge badge-danger">CHEAPER ${r.cheapest_sibling_fee_pct}%</span>`
-      : r.fee_binstep_ratio >= 1.8
-        ? `<span class="badge badge-bid">MONOPOLY</span>`
-        : "";
-    const setupLbl = r.entry_setup && r.entry_setup !== "NEUTRAL" ? ` · ${r.entry_setup.replace(/_/g, " ")}` : "";
+    const bans = r.hard_bans || [];
+    const trigBadge = r.entry_trigger && r.entry_trigger !== "NONE"
+      ? `<span class="badge badge-bid">${esc(r.entry_trigger.replace("_", " "))}</span>`
+      : "";
+    const banBadge = bans.length
+      ? `<span class="badge badge-danger" title="${esc(bans[0].reason)}">⛔ ${esc(bans[0].label)}</span>`
+      : "";
+    const monoBadge = !bans.length && !r.has_cheaper_pool && r.fee_binstep_ratio >= 1.8
+      ? `<span class="badge badge-info">MONOPOLY</span>`
+      : "";
+    const setupLbl = r.trigger_reason ? ` · ${r.trigger_reason}` : "";
     return `
       <tr class="${sel}" data-pool="${esc(r.pool)}">
         <td>
@@ -178,7 +192,7 @@ function renderRadar() {
             <button type="button" class="btn-ghost watch-btn ${watched ? "watched" : ""}" data-pool="${esc(r.pool)}" aria-label="Toggle watchlist">${watched ? "★" : "☆"}</button>
             <span>${esc(r.symbol)}/SOL</span>
             <span class="badge ${tierCls}">${esc(r.tier)} ${r.score}</span>
-            ${monoBadge} ${taxBadge}
+            ${trigBadge} ${banBadge} ${monoBadge} ${taxBadge}
           </div>
           <div class="pool-sub">${r.bin_step_bps} bps · ${r.base_fee_pct}% fee · MC ${fmtUsd(r.mcap_usd)}${esc(setupLbl)}</div>
         </td>
@@ -199,7 +213,7 @@ function renderRadar() {
           <div class="pool-sub">${Number(r.est_yield_1h_pct).toFixed(1)}%/h · ${fmtUsd(r[feeKey])}</div>
         </td>
         <td class="r">
-          <button type="button" class="btn btn-primary quick-farm-btn" data-pool="${esc(r.pool)}">1-Bin</button>
+          <button type="button" class="btn ${bans.length ? "btn-danger" : "btn-primary"} quick-farm-btn" data-pool="${esc(r.pool)}">1-Bin</button>
         </td>
       </tr>`;
   }).join("");
@@ -208,7 +222,7 @@ function renderRadar() {
     <table>
       <thead>
         <tr>
-          <th>POOL<small>tier · bin step · fee · mc</small></th>
+          <th>POOL<small>trigger · ban · bin step · mc</small></th>
           <th class="r">RATIO<small>fee/step · EV</small></th>
           <th class="r">NEAR ±3 TVL<small>your share · pool TVL</small></th>
           <th class="r">VOL ${w.toUpperCase()}<small>vol / TVL %</small></th>
@@ -271,6 +285,14 @@ function renderDetail() {
   const rangePct = (((1 + poolObj.bin_step_bps / 10000) ** bins - 1) * 100).toFixed(2);
   const ilCls = poolObj.il_breakeven_grade === "FAST" ? "pos" : poolObj.il_breakeven_grade === "MOD" ? "warn" : "neg";
 
+  const bans = poolObj.hard_bans || [];
+  let signalHtml = "";
+  if (bans.length) {
+    signalHtml = `<div class="signal-banner ban"><strong>⛔ LARANGAN KERAS (${bans.map(b => esc(b.label)).join(" · ")})</strong>${bans.map(b => `<div>• ${esc(b.reason)}</div>`).join("")}</div>`;
+  } else if (poolObj.entry_trigger && poolObj.entry_trigger !== "NONE") {
+    signalHtml = `<div class="signal-banner trig"><strong>${esc(poolObj.trigger_label || poolObj.entry_trigger)}</strong><div>${esc(poolObj.trigger_reason)}</div></div>`;
+  }
+
   pane.innerHTML = `
     <div class="detail-head">
       <div>
@@ -279,6 +301,8 @@ function renderDetail() {
       </div>
       <span class="badge ${poolObj.tier === "A+" ? "badge-bid" : "badge-info"}">${esc(poolObj.tier)} · ${poolObj.score}</span>
     </div>
+
+    ${signalHtml}
 
     <div class="depth-box">
       <div class="depth-head">

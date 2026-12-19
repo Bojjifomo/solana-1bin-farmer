@@ -228,6 +228,26 @@ def evaluate_pool(
     created_ms = int(dex.get("created_ms") or 0)
     age_hours = round(max(0.0, (time.time() * 1000 - created_ms) / 3_600_000), 1) if created_ms > 0 else None
 
+    chg_15m = float(ta_info.get("chg_15m_pct") if "chg_15m_pct" in ta_info else chg_5m * 2.0)
+    chg_1h_eff = float(ta_info.get("chg_1h_pct") if "chg_1h_pct" in ta_info else chg_1h)
+    from_high = float(ta_info.get("from_high_pct") if "from_high_pct" in ta_info else (-10.0 if vol_5m >= 8000 else -2.0))
+    vol_spike = float(ta_info.get("vol_spike_ratio") if "vol_spike_ratio" in ta_info else ((vol_5m * 12.0) / max(vol_1h, 1.0)))
+
+    trig = ta.classify_entry_trigger(
+        fee_binstep_ratio=m.fee_binstep_ratio,
+        base_fee_pct=my_fee,
+        has_cheaper_pool=has_cheaper_pool,
+        il_breakeven_min=m.il_breakeven_min,
+        vol_5m_usd=vol_5m,
+        vol_spike_ratio=vol_spike,
+        chg_15m_pct=chg_15m,
+        chg_1h_pct=chg_1h_eff,
+        from_high_pct=from_high,
+        age_hours=age_hours,
+        ta_signal=ta_signal,
+        passes_gates=(len(reasons) == 0),
+    )
+
     return {
         **parsed,
         "mcap_usd": round(mcap, 2),
@@ -242,7 +262,7 @@ def evaluate_pool(
         "vol_tvl_6h_pct": round((vol_6h / tvl * 100.0) if tvl > 0 else 0.0, 1),
         "vol_tvl_24h_pct": round((vol_24h / tvl * 100.0) if tvl > 0 else 0.0, 1),
         "price_change_5m": round(chg_5m, 2),
-        "price_change_1h": round(chg_1h, 2),
+        "price_change_1h": round(chg_1h_eff, 2),
         "tax_pct": tax_pct,
         "is_token_2022": is_2022,
         "has_cheaper_pool": has_cheaper_pool,
@@ -252,6 +272,10 @@ def evaluate_pool(
         "ta_signal": ta_signal,
         "ta_pass": ta_pass,
         "ta_summary": ta_summary,
+        "entry_trigger": trig["entry_trigger"],
+        "trigger_label": trig["trigger_label"],
+        "trigger_reason": trig["trigger_reason"],
+        "hard_bans": trig["hard_bans"],
         "onchain_verified": bool(onchain.get("ok")),
         "active_bin_id": onchain.get("activeBinId"),
         "bins_depth": bins_depth,
@@ -439,6 +463,8 @@ class ActiveBinScreener:
         now = time.time()
         due: list[dict[str, Any]] = []
         for row in self.last_rows:
+            if row.get("hard_bans") or row.get("entry_trigger") not in ("TRIGGER_A", "TRIGGER_B", "TRIGGER_C"):
+                continue
             if not row.get("passes_gates") or float(row.get("score") or 0) < min_score:
                 continue
             if float(row.get("il_breakeven_min") or 999.0) > max_il_min:
