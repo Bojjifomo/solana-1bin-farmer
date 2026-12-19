@@ -104,7 +104,17 @@ def dexscreener_tokens(mints: list[str]) -> dict[str, dict]:
             agg_6h = sum(float((p.get("volume") or {}).get("h6") or 0) for p in pairs)
             agg_24h = sum(float((p.get("volume") or {}).get("h24") or 0) for p in pairs)
             created_ms = min((int(p.get("pairCreatedAt") or 0) for p in pairs if p.get("pairCreatedAt")), default=0)
+            flow = {}
+            for pair in pairs:
+                counts = (pair.get("txns") or {}).get("m5") or {}
+                if pair.get("pairAddress"):
+                    flow[pair["pairAddress"]] = {
+                        "buys": counts.get("buys"), "sells": counts.get("sells"),
+                        "volume": (pair.get("volume") or {}).get("m5"),
+                    }
             out[mint] = {
+                "observed_at": time.time(),
+                "pool_flow": flow,
                 "mcap_usd": float(best.get("marketCap") or best.get("fdv") or 0),
                 "price_usd": float(best.get("priceUsd") or 0),
                 "price_change_5m": float((best.get("priceChange") or {}).get("m5") or 0),

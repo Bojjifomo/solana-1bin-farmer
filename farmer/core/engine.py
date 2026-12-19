@@ -89,6 +89,12 @@ class FarmerTask:
     operation_id: str = ""
     reconciliation: list[dict[str, Any]] = field(default_factory=list)
     paper_markout_sol: float = 0.0
+    crowding_bin: int | None = None
+    initial_bin_share_pct: float | None = None
+    current_bin_share_pct: float | None = None
+    active_tvl_sol: float | None = None
+    crowding_exit: bool = False
+    crowding_slot: int = -1
 
     # Metadata & recent events
     created_at: int = field(default_factory=lambda: int(time.time()))
@@ -447,6 +453,44 @@ class FarmerEngine:
         if task.entry_price > 0:
             task.token_delta_pct = round(((task.current_price - task.entry_price) / task.entry_price) * 100.0, 2)
 
+    def observe_crowding(self, row, cfg):
+        """Compare like-for-like target bin shares across fresh, ordered scans."""
+        settings = cfg.get("microstructure", {})
+        if (not row.get("depth_verified") or not row.get("oldest_observation")
+                or not 0 <= time.time() - row["oldest_observation"] <= settings.get("max_age_sec", 120)):
+            return
+        with self._lock:
+            for task in self.tasks.values():
+                if (task.pool != row["pool"] or task.status != "RUNNING" or row.get("slot") is None
+                        or task.crowding_slot >= row["slot"]):
+                    continue
+                task.crowding_slot = row["slot"]
+                task.active_tvl_sol = row["active_tvl_sol"]
+                target = task.upper_bin_id if task.side == "BID_SOL" else task.lower_bin_id
+                direction = -1 if row.get("sol_is_x") else 1
+                depth = next((b["totalSolEq"] for b in row["bins_depth"]
+                              if direction * b["binId"] == target), None)
+                if depth is None or depth <= 0:
+                    continue
+                owned = (task.principal_sol + task.principal_tok * task.current_price) / task.bins
+                if owned <= 0:
+                    continue
+                share = min(100, 100 * owned / (depth + (owned if task.dry_run else 0)))
+                if target != task.crowding_bin:
+                    task.crowding_bin = target
+                    task.initial_bin_share_pct = share
+                    task.crowding_exit = False
+                task.current_bin_share_pct = share
+                decline = 100 * (1 - share / task.initial_bin_share_pct)
+                if decline >= settings.get("crowding_drop_pct", 50) and not task.crowding_exit:
+                    task.crowding_exit = True
+                    task.add_event("crowding_exit", f"Target bin share down {decline:.1f}%")
+                row["crowding_exit"] = task.crowding_exit
+                self._save()
+                if task.crowding_exit and settings.get("crowding_exit_enabled") is True:
+                    self.close_task(task.task_id, reason="crowding_exit", cfg=cfg)
+                return
+
     def step_task(
         self,
         task_id: str,
@@ -586,6 +630,8 @@ class FarmerEngine:
     def _execute_rebalance(self, task: FarmerTask, direction: str, cfg: dict[str, Any] | None = None) -> str:
         fcfg = (cfg or {}).get("farmer") or {}
         task.oor_since_ts = None
+        task.crowding_bin = None
+        task.crowding_exit = False
         n = task.bins
 
         if direction in ("TO_ASK", "RECENTER_ASK"):
@@ -745,6 +791,12 @@ class FarmerEngine:
             self.journal.record(
                 {
                     "task_id": task.task_id,
+                    "token_mint": task.token_mint,
+                    "opened_at": task.created_at,
+                    "rent_locked_sol": task.rent_locked_sol,
+                    "paper_markout_sol": task.paper_markout_sol,
+                    "crowding_exit": task.crowding_exit,
+                    "operation_id": task.operation_id,
                     "symbol": task.symbol,
                     "pool": task.pool,
                     "bins": task.bins,

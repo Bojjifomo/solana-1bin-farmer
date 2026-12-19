@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 from typing import Any
 
+from .recorder import TapeRecorder
+
 from . import api, node_bridge, ta
-from .math1bin import classify_entry_setup, compute_1bin_metrics
+from .math1bin import classify_entry_setup, compute_1bin_metrics, microstructure
 
 SOL_MINT = api.SOL_MINT
 
@@ -77,6 +80,8 @@ def parse_meteora_pool(raw: dict) -> dict[str, Any]:
         "tvl_usd": round(tvl_usd, 2),
         "mcap_usd": round(mcap_usd, 2),
         "holders": holders,
+        "observed_at": time.time(),
+        "observed_sol_usd": _f((tx if sol_is_x else ty).get("price")),
         "sol_price_usd": sol_price,
         "token_price_usd": tok_price,
         "vol_5m_usd": round(vol_5m, 2),
@@ -135,6 +140,7 @@ def evaluate_pool(
     ta_info: dict[str, Any] | None = None,
     siblings: list[dict[str, Any]] | None = None,
     start_sol: float = 1.0,
+    sample: bool = False,
 ) -> dict[str, Any]:
     dex = dex or {}
     rug = rug or {}
@@ -175,6 +181,11 @@ def evaluate_pool(
         price_change_1h_pct=chg_1h,
     )
 
+    signals = microstructure(parsed, dex, onchain, cfg, start_sol, time.time())
+    if not signals["depth_verified"]:
+        onchain = {}
+    if not verified_tax:
+        signals.update(modeled_net_ev_hr_pct=None, min_viable_sol=None, confidence="partial")
     onchain_sol_eq = onchain.get("activeBinSolEq") if onchain.get("ok") else None
     onchain_near3 = onchain.get("nearBin3SolEq") if onchain.get("ok") else None
     onchain_near5 = onchain.get("nearBin5SolEq") if onchain.get("ok") else None
@@ -205,7 +216,7 @@ def evaluate_pool(
     ta_summary = ta_info.get("ta_summary") or entry_setup.replace("_", " ").title()
 
     # Hard gates check (grounded in 97-campaign wallet DNA + Near-Bin IL Breakeven)
-    reasons: list[str] = []
+    reasons = [] if sample else list(signals["refusal_reasons"])
     if not verified_tax:
         reasons.append("Unknown transfer tax or unsupported token program")
     if m.fee_binstep_ratio < float(scfg.get("min_fee_binstep_ratio", 1.8)):
@@ -254,6 +265,10 @@ def evaluate_pool(
 
     return {
         **parsed,
+        **signals,
+        "refusal_reasons": reasons,
+        "sample": sample,
+        "crowding_exit": False,
         "mcap_usd": round(mcap, 2),
         "age_hours": age_hours,
         "image_url": dex.get("image_url") or "",
@@ -376,13 +391,24 @@ def sample_offline_pools() -> list[dict[str, Any]]:
 
 
 class ActiveBinScreener:
-    def __init__(self):
+    def __init__(self, data_dir=None):
+        self.recorder = TapeRecorder(data_dir or Path(__file__).resolve().parents[2] / "data")
+        self._observations = {}
         self.last_scan_at: int = 0
         self.last_rows: list[dict[str, Any]] = []
         self.last_regime: dict[str, str] = {"yield": "Low", "activity": "Low", "trend": "Choppy"}
         self.last_error: str | None = None
         self.source: str = "idle"
         self._alert_sent_at: dict[str, float] = {}
+
+    def live_candidate(self, pool, capital, cfg):
+        """Reprice the requested size and recheck timestamps, including queued auto-spawns."""
+        if self.source != "live-meteora" or pool not in self._observations:
+            raise ValueError("Fresh on-chain scan required")
+        row = evaluate_pool(cfg=cfg, start_sol=capital, **self._observations[pool])
+        if not row["passes_gates"]:
+            raise ValueError(", ".join(row["gate_notes"]))
+        return row
 
     def scan(self, cfg: dict[str, Any], *, inspect_onchain: bool = False) -> dict[str, Any]:
         offline = os.environ.get("FARMER_OFFLINE") == "1"
@@ -391,6 +417,7 @@ class ActiveBinScreener:
         raw_pools: list[dict] = []
         dex_map: dict[str, dict] = {}
         self.last_error = None
+        observations = {}
 
         if offline:
             raw_pools = sample_offline_pools()
@@ -418,6 +445,7 @@ class ActiveBinScreener:
                 p,
                 cfg,
                 dex=dex_map.get(p["token_mint"]),
+                sample=offline,
                 rug={"tax_pct": 0.0, "is_token_2022": False, "verified": True} if offline else None,
                 siblings=by_mint.get(p["token_mint"]),
                 start_sol=start_sol,
@@ -429,24 +457,36 @@ class ActiveBinScreener:
         # Enrich top N candidates with RugCheck (Token-2022 tax), TA (5m OHLCV), and ±5 bin on-chain depth
         if self.source == "live-meteora":
             top_n = int(scfg.get("inspect_top_n") or 6)
+            inspect_onchain = (inspect_onchain or cfg.get("recorder", {}).get("enabled") is True
+                               or os.getenv("FARMER_LIVE") == "1"
+                               or cfg.get("microstructure", {}).get("crowding_exit_enabled") is True)
             exec_ok, _ = node_bridge.executor_ready()
             for idx, row in enumerate(prelim[:top_n]):
                 rug = api.rugcheck_summary(row["token_mint"])
                 ta_info = ta.analyze_pool(row["pool"], timeframe="5m")
                 onchain = node_bridge.inspect_active_bin(row["pool"], radius=5) if (inspect_onchain and exec_ok) else {}
                 parsed = next(p for p in parsed_list if p["pool"] == row["pool"])
-                prelim[idx] = evaluate_pool(
-                    parsed,
-                    cfg,
-                    dex=dex_map.get(row["token_mint"]),
-                    rug=rug,
-                    onchain=onchain,
-                    ta_info=ta_info,
-                    siblings=by_mint.get(row["token_mint"]),
-                    start_sol=start_sol,
-                )
+                observations[row["pool"]] = dict(parsed=parsed, dex=dex_map.get(row["token_mint"]),
+                                                  rug=rug, onchain=onchain, ta_info=ta_info,
+                                                  siblings=by_mint.get(row["token_mint"]))
+                prelim[idx] = evaluate_pool(cfg=cfg, start_sol=start_sol, **observations[row["pool"]])
             prelim.sort(key=lambda r: (r["passes_gates"], r["score"], r["est_yield_1h_pct"]), reverse=True)
 
+        if self.source == "live-meteora":
+            now = time.time()
+            for row in prelim:
+                if row["oldest_observation"]:
+                    row["data_age_sec"] = now - row["oldest_observation"]
+                    if row["data_age_sec"] > cfg.get("microstructure", {}).get("max_age_sec", 120):
+                        row["passes_gates"] = False
+                        row["confidence"] = "stale"
+                        if "Stale or missing timestamps" not in row["gate_notes"]:
+                            row["gate_notes"].append("Stale or missing timestamps")
+            try:
+                self.recorder.record(prelim, cfg, now)
+            except (OSError, ValueError, TypeError):
+                self.last_error = "Tape recorder could not save scan"
+        self._observations = observations
         self.last_rows = prelim
         self.last_regime = classify_regime(prelim)
         self.last_scan_at = int(time.time())

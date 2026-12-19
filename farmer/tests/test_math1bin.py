@@ -133,8 +133,8 @@ class TestScreener(unittest.TestCase):
             skynet = parse_meteora_pool(sample_offline_pools()[0])
             cheaper_sibling = {**skynet, "pool": "CheaperPool999", "base_fee_pct": 0.5, "tvl_usd": 25_000.0}
             risk = {"verified": True, "tax_pct": 0, "is_token_2022": False}
-            row_mono = evaluate_pool(skynet, cfg, siblings=[skynet], rug=risk)
-            row_comp = evaluate_pool(skynet, cfg, siblings=[skynet, cheaper_sibling], rug=risk)
+            row_mono = evaluate_pool(skynet, cfg, siblings=[skynet], rug=risk, sample=True)
+            row_comp = evaluate_pool(skynet, cfg, siblings=[skynet, cheaper_sibling], rug=risk, sample=True)
             self.assertTrue(row_mono["fee_monopoly"])
             self.assertTrue(row_mono["passes_gates"])
             self.assertFalse(row_comp["fee_monopoly"])
