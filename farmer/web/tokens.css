@@ -14,16 +14,17 @@
 
   /* Hairline Borders */
   --line: #212c3f;
-  --line-strong: #334560;
+  --line-strong: #607898;
 
   /* Ink */
   --text: #edf2f7;
   --text-secondary: #b6c2d6;
-  --muted: #8b9bb4;
-  --faint: #657690;
+  --muted: #a5b5cd;
+  --faint: #9eacc3;
 
   /* Domain Signals & Solana Identity */
-  --accent: #a78bfa;
+  --accent: #c3acff;
+  --touch: 44px;
   --accent-glow: rgba(167, 139, 250, 0.16);
   --green: #34d399;
   --green-bg: rgba(52, 211, 153, 0.12);
@@ -31,7 +32,7 @@
   --yellow: #fbbf24;
   --yellow-bg: rgba(251, 191, 36, 0.14);
   --yellow-border: rgba(251, 191, 36, 0.45);
-  --red: #f87171;
+  --red: #ff9090;
   --red-bg: rgba(248, 113, 113, 0.14);
   --red-border: rgba(248, 113, 113, 0.5);
   --blue: #38bdf8;
@@ -40,7 +41,7 @@
 
   /* Primary Execution Button */
   --primary: #10b981;
-  --primary-hover: #059669;
+  --primary-hover: #28cf99;
   --primary-ink: #03150e;
 
   /* Typography */
