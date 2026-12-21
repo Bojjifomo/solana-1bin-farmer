@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#080b10" />
   <title>Solana 1-Bin Farmer · Meteora DLMM</title>
-  <link rel="stylesheet" href="/tokens.css?v=2" />
-  <link rel="stylesheet" href="/style.css?v=5" />
+  <link rel="stylesheet" href="/tokens.css?v=3" />
+  <link rel="stylesheet" href="/style.css?v=8" />
 </head>
 <body>
   <header class="top">
@@ -17,15 +17,15 @@
       <button type="button" class="tab" role="tab" data-view="backtest" aria-selected="false">Backtest</button>
       <button type="button" class="tab" role="tab" data-view="journal" aria-selected="false">Journal</button>
     </nav>
-    <div class="stat">deployed <b id="stDeployed">0.000</b></div>
-    <div class="stat">stacked <b id="stStacked">0.000</b></div>
-    <div class="stat">fees <b class="pos" id="stFees">0.0000</b></div>
-    <div class="stat">net pnl <b id="stPnl">+0.0000</b></div>
+    <div class="stat">dep <b id="stDeployed">0.00</b></div>
+    <div class="stat">liq <b id="stStacked">0.00</b></div>
+    <div class="stat">fee <b class="pos" id="stFees">0.000</b></div>
+    <div class="stat">pnl <b id="stPnl">+0.000</b></div>
     <div class="spacer"></div>
     <button type="button" class="chip" id="btnFeed" title="Live activity feed">Feed</button>
-    <button type="button" class="chip" id="btnSettings" title="Screener & Farmer settings">Settings</button>
-    <span class="chip paper" id="modeChip">PAPER</span>
-    <span class="chip info" id="walletChip">read-only</span>
+    <button type="button" class="chip" id="btnSettings" title="Screener & Farmer settings">⚙</button>
+    <span class="chip paper" id="modeChip">DRY-RUN</span>
+    <span class="chip info" id="walletChip">Read only</span>
     <span class="chip live" id="regimeChip">● --</span>
   </header>
 
@@ -35,19 +35,19 @@
   </div>
 
   <section id="attention" aria-label="Transaction reconciliation" role="alert" hidden></section>
+
   <main class="workspace">
     <!-- LEFT MASTER PANE -->
     <div class="left">
-      <!-- VIEW 1: ACTIVE-BIN RADAR -->
+      <!-- VIEW 1: ASYMMETRICAL 1-BIN RADAR -->
       <section id="view-radar">
         <div class="bar">
-          <span class="title">ACTIVE-BIN RADAR</span>
+          <span class="title">ASYMMETRICAL RADAR</span>
           <div class="seg" id="modeSeg" role="group" aria-label="Pool filter mode">
-            <button type="button" data-m="all" class="on">ALL</button>
-            <button type="button" data-m="triggers">TRIGGERS <span id="nTrig">0</span></button>
-            <button type="button" data-m="pass">PASS</button>
-            <button type="button" data-m="aplus">A+ ONLY</button>
-            <button type="button" data-m="watch">WATCH <span id="nWatch">0</span></button>
+            <button type="button" data-m="asym" class="on">ASYM <span class="seg-n" id="nAsym">0</span></button>
+            <button type="button" data-m="triggers">TRIGGERS <span class="seg-n" id="nTrig">0</span></button>
+            <button type="button" data-m="watch">WATCH <span class="seg-n" id="nWatch">0</span></button>
+            <button type="button" data-m="all">ALL <span class="seg-n" id="nAll">0</span></button>
           </div>
           <span class="spacer"></span>
           <div class="seg" id="winSeg" role="group" aria-label="Volume window">
@@ -58,22 +58,18 @@
           </div>
         </div>
         <div class="bar filters">
-          <input class="input" aria-label="Search pools" id="qSearch" type="search" placeholder="Search symbol or pool address (/)" autocomplete="off" />
+          <input class="input search-input" aria-label="Search pools" id="qSearch" type="search" placeholder="Search token or pool address (/)" autocomplete="off" />
           <label class="check-lbl">
             Min Ratio
             <select class="select" id="minRatioFilter">
               <option value="0">All</option>
-              <option value="1" selected>1.0x+</option>
               <option value="1.5">1.5x+</option>
+              <option value="1.8" selected>1.8x+</option>
               <option value="2">2.0x+</option>
             </select>
           </label>
-          <label class="check-lbl">
-            <input type="checkbox" id="hideSkip" />
-            Hide SKIP
-          </label>
           <span class="spacer"></span>
-          <button type="button" class="btn" id="columnToggle" aria-pressed="false">Volume &amp; yield</button>
+          <button type="button" class="btn" id="columnToggle" aria-pressed="false">Microstructure</button>
           <span class="muted mono" id="scanMeta">--</span>
         </div>
         <div class="tablewrap" id="radarRoot"></div>
@@ -132,8 +128,10 @@
             </div>
             <button type="submit" class="btn btn-primary">Run 5-Regime Backtest</button>
           </form>
-          <button type="button" class="btn" id="stressTest">Run synthetic stress · 5 mints</button>
-          <div id="stressOutput" role="status"></div>
+          <div class="bt-subbar">
+            <button type="button" class="btn" id="stressTest">Run synthetic stress · 5 mints</button>
+            <div id="stressOutput" class="muted mono" role="status"></div>
+          </div>
           <div id="btRoot"></div>
         </div>
       </section>
@@ -150,11 +148,11 @@
       </section>
     </div>
 
-    <!-- RIGHT DETAIL & LAUNCH DRAWER (LP-Terminal style) -->
+    <!-- RIGHT DETAIL & 1-CLICK LAUNCH DRAWER (LP-Terminal style, 440px) -->
     <aside class="right" id="detailPane" aria-label="Pool detail and 1-bin launch plan">
       <div class="state-box">
         <h3>Select a pool</h3>
-        <p>Click any pool in Radar to inspect Active-Bin EV math and launch a 1-Bin Farmer task.</p>
+        <p>Click any asymmetrical pool on the left to inspect its checklist and launch a 1-Bin Farmer task.</p>
       </div>
     </aside>
   </main>
@@ -171,7 +169,7 @@
   <aside class="actpanel hidden" id="actPanel" aria-label="Live activity feed">
     <div class="actpanel-head">
       <span>Live Activity Feed</span>
-      <button type="button" class="btn-ghost" id="closeFeedBtn">Close</button>
+      <button type="button" class="btn" id="closeFeedBtn">Close</button>
     </div>
     <div id="actList"></div>
   </aside>
@@ -218,6 +216,6 @@
   </dialog>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script type="module" src="/app.js?v=6"></script>
+  <script type="module" src="/app.js?v=9"></script>
 </body>
 </html>

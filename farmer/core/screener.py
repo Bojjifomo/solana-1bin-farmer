@@ -204,7 +204,7 @@ def evaluate_pool(
         onchain_near3_sol_eq=onchain_near3,
         onchain_near5_sol_eq=onchain_near5,
         crowding_ratio=crowding,
-        tax_pct=tax_pct if verified_tax else 100.0,
+        tax_pct=float(rug.get("tax_pct") or 0.0) if verified_tax else (float(rug.get("tax_pct") or 0.0) if rug.get("tax_pct") is not None else 0.0),
         price_change_5m_pct=chg_5m,
         price_change_1h_pct=chg_1h,
         has_cheaper_pool=has_cheaper_pool,
@@ -215,30 +215,45 @@ def evaluate_pool(
     ta_pass = bool(ta_info["ta_pass"]) if "ta_pass" in ta_info else (entry_setup in ("PUMP_SPIKE", "POST_PUMP_SIDEWAYS"))
     ta_summary = ta_info.get("ta_summary") or entry_setup.replace("_", " ").title()
 
-    # Hard gates check (grounded in 97-campaign wallet DNA + Near-Bin IL Breakeven)
+    # Core asymmetrical fee-edge gates (separate from live-only telemetry verification)
+    eff_fee_pct = signals.get("effective_fee_pct")
+    eff_ratio = (
+        round((float(eff_fee_pct) * 100.0) / float(parsed["bin_step_bps"]), 2)
+        if eff_fee_pct is not None and int(parsed["bin_step_bps"]) > 0
+        else m.fee_binstep_ratio
+    )
+    min_ratio_cfg = float(scfg.get("min_fee_binstep_ratio", 1.8))
+    asym_blocks: list[str] = []
+    if max(m.fee_binstep_ratio, eff_ratio) < min_ratio_cfg:
+        asym_blocks.append(f"ratio {m.fee_binstep_ratio:.2f}x < {min_ratio_cfg}x")
+    if scfg.get("require_fee_monopoly", True) and has_cheaper_pool:
+        asym_blocks.append(f"cheaper pool ({cheapest_sibling_fee:.2f}%)")
+    if entry_setup == "FREEFALL" or ta_signal == "FREEFALL":
+        asym_blocks.append("freefall dump")
+    if my_fee < float(scfg.get("min_base_fee_pct", 1.0)):
+        asym_blocks.append(f"fee {my_fee:.2f}% low")
+    if int(parsed["bin_step_bps"]) > int(scfg.get("max_bin_step_bps", 150)):
+        asym_blocks.append(f"bin {parsed['bin_step_bps']}bps wide")
+    if mcap > 0 and mcap < float(scfg.get("min_mcap_usd", 400_000)):
+        asym_blocks.append("MC low")
+    if mcap > float(scfg.get("max_mcap_usd", 25_000_000)):
+        asym_blocks.append("MC high")
+    if tvl < float(scfg.get("min_tvl_usd", 15_000)):
+        asym_blocks.append("TVL low")
+    if vol_1h < float(scfg.get("min_vol_1h_usd", 8_000)):
+        asym_blocks.append("Vol 1h low")
+    if m.crowding_ratio > float(scfg.get("max_crowding_ratio", 6.0)):
+        asym_blocks.append("crowded active bin")
+    if m.il_breakeven_min > float(scfg.get("max_asym_il_breakeven_min", 25.0)):
+        asym_blocks.append(f"IL cover {m.il_breakeven_min:.0f}m slow")
+
+    # Live-execution strict fail-closed gates (includes microstructure & verified tax)
     reasons = [] if sample else list(signals["refusal_reasons"])
     if not verified_tax:
         reasons.append("Unknown transfer tax or unsupported token program")
-    if m.fee_binstep_ratio < float(scfg.get("min_fee_binstep_ratio", 1.8)):
-        reasons.append(f"ratio {m.fee_binstep_ratio:.2f}x < {scfg.get('min_fee_binstep_ratio', 1.8)}x")
-    if scfg.get("require_fee_monopoly", True) and has_cheaper_pool:
-        reasons.append(f"cheaper pool ({cheapest_sibling_fee:.2f}%)")
-    if entry_setup == "FREEFALL" or ta_signal == "FREEFALL":
-        reasons.append("freefall dump")
-    if my_fee < float(scfg.get("min_base_fee_pct", 1.0)):
-        reasons.append(f"fee {my_fee:.2f}% low")
-    if int(parsed["bin_step_bps"]) > int(scfg.get("max_bin_step_bps", 150)):
-        reasons.append(f"bin {parsed['bin_step_bps']}bps wide")
-    if mcap > 0 and mcap < float(scfg.get("min_mcap_usd", 400_000)):
-        reasons.append("MC low")
-    if mcap > float(scfg.get("max_mcap_usd", 25_000_000)):
-        reasons.append("MC high")
-    if tvl < float(scfg.get("min_tvl_usd", 15_000)):
-        reasons.append("TVL low")
-    if vol_1h < float(scfg.get("min_vol_1h_usd", 8_000)):
-        reasons.append("Vol 1h low")
-    if m.crowding_ratio > float(scfg.get("max_crowding_ratio", 6.0)):
-        reasons.append("crowded active bin")
+    for note in asym_blocks:
+        if note not in reasons:
+            reasons.append(note)
 
     created_ms = int(dex.get("created_ms") or 0)
     age_hours = round(max(0.0, (time.time() * 1000 - created_ms) / 3_600_000), 1) if created_ms > 0 else None
@@ -248,8 +263,9 @@ def evaluate_pool(
     from_high = float(ta_info.get("from_high_pct") if "from_high_pct" in ta_info else (-10.0 if vol_5m >= 8000 else -2.0))
     vol_spike = float(ta_info.get("vol_spike_ratio") if "vol_spike_ratio" in ta_info else ((vol_5m * 12.0) / max(vol_1h, 1.0)))
 
+    asym_pass = len(asym_blocks) == 0
     trig = ta.classify_entry_trigger(
-        fee_binstep_ratio=m.fee_binstep_ratio,
+        fee_binstep_ratio=max(m.fee_binstep_ratio, eff_ratio),
         base_fee_pct=my_fee,
         has_cheaper_pool=has_cheaper_pool,
         il_breakeven_min=m.il_breakeven_min,
@@ -260,13 +276,72 @@ def evaluate_pool(
         from_high_pct=from_high,
         age_hours=age_hours,
         ta_signal=ta_signal,
-        passes_gates=(len(reasons) == 0),
+        passes_gates=asym_pass,
     )
+    if trig["hard_bans"]:
+        asym_pass = False
+
+    # LP-Terminal verdict: OPEN (green) | CAREFUL (amber) | WAIT (red) | SKIP (muted)
+    live_only_issues = [r for r in reasons if r not in asym_blocks]
+    if asym_pass and not trig["hard_bans"]:
+        if m.il_breakeven_min <= 12.0 and (len(reasons) == 0 or sample or max(m.fee_binstep_ratio, eff_ratio) >= 2.0):
+            verdict = "OPEN"
+            verdict_summary = (
+                trig["trigger_label"]
+                if trig["entry_trigger"] != "NONE"
+                else f"Asymmetrical {max(m.fee_binstep_ratio, eff_ratio):.2f}x · IL cover {m.il_breakeven_min:.1f}m"
+            )
+        else:
+            verdict = "CAREFUL"
+            verdict_summary = f"Edge {max(m.fee_binstep_ratio, eff_ratio):.2f}x · IL {m.il_breakeven_min:.1f}m"
+    elif max(m.fee_binstep_ratio, eff_ratio) < 1.5 or vol_1h < 4000 or tvl < 15000:
+        verdict = "SKIP"
+        verdict_summary = asym_blocks[0] if asym_blocks else "Low edge"
+    elif trig["hard_bans"]:
+        verdict = "WAIT"
+        verdict_summary = trig["hard_bans"][0]["label"]
+    else:
+        verdict = "WAIT"
+        verdict_summary = asym_blocks[0] if asym_blocks else "Wait for setup"
+
+    # LP-Terminal ✓ / ⚠ / ✗ checklist for instant 2-second comprehension
+    checklist: list[dict[str, str]] = []
+    if max(m.fee_binstep_ratio, eff_ratio) >= min_ratio_cfg:
+        fee_txt = f"{eff_fee_pct:.2f}% eff" if eff_fee_pct is not None else f"{my_fee:.2f}% base"
+        checklist.append({"kind": "ok", "text": f"Asymmetrical fee edge {max(m.fee_binstep_ratio, eff_ratio):.2f}x ({parsed['bin_step_bps']} bps / {fee_txt})"})
+    else:
+        checklist.append({"kind": "bad", "text": f"Fee/BinStep {m.fee_binstep_ratio:.2f}x di bawah minimal {min_ratio_cfg}x"})
+
+    if not has_cheaper_pool:
+        checklist.append({"kind": "ok", "text": "Fee Monopoly (belum ada pool lebih murah >= $10k TVL)"})
+    else:
+        checklist.append({"kind": "bad", "text": f"Ada pool kompetitor lebih murah ({cheapest_sibling_fee:.2f}%)"})
+
+    if m.il_breakeven_min <= 12.0:
+        checklist.append({"kind": "ok", "text": f"IL Breakeven cepat: {m.il_breakeven_min:.1f} menit ({m.est_yield_1h_pct:.1f}%/jam di ±3 bin)"})
+    elif m.il_breakeven_min <= 25.0:
+        checklist.append({"kind": "warn", "text": f"IL Breakeven moderat: {m.il_breakeven_min:.1f} menit ({m.est_yield_1h_pct:.1f}%/jam)"})
+    else:
+        checklist.append({"kind": "bad", "text": f"IL Breakeven lambat ({m.il_breakeven_min:.0f}m) — volume terlalu tipis vs near-bin TVL"})
+
+    for ban in trig["hard_bans"]:
+        checklist.append({"kind": "bad", "text": f"Larangan keras: {ban['label']} — {ban['reason']}"})
+
+    if not verified_tax and not sample:
+        checklist.append({"kind": "warn", "text": "Transfer tax belum terverifikasi (Paper OK · cek token sebelum Live)"})
+    elif live_only_issues and not sample:
+        checklist.append({"kind": "warn", "text": f"Live preflight: {' · '.join(live_only_issues[:2])}"})
 
     return {
         **parsed,
         **signals,
         "refusal_reasons": reasons,
+        "asym_pass": asym_pass,
+        "asym_blocks": asym_blocks,
+        "verdict": verdict,
+        "verdict_summary": verdict_summary,
+        "checklist": checklist,
+        "effective_ratio": eff_ratio,
         "sample": sample,
         "crowding_exit": False,
         "mcap_usd": round(mcap, 2),
@@ -454,9 +529,10 @@ class ActiveBinScreener:
 
         prelim.sort(
             key=lambda r: (
+                r["asym_pass"],
                 r["passes_gates"],
-                r["fee_binstep_ratio"] >= float(scfg.get("min_fee_binstep_ratio", 1.8)),
-                not r["has_cheaper_pool"],
+                r["entry_trigger"] != "NONE",
+                r["score"],
                 r["est_yield_1h_pct"],
                 r["vol_1h_usd"],
             ),
@@ -479,7 +555,16 @@ class ActiveBinScreener:
                                                   rug=rug, onchain=onchain, ta_info=ta_info,
                                                   siblings=by_mint.get(row["token_mint"]))
                 prelim[idx] = evaluate_pool(cfg=cfg, start_sol=start_sol, **observations[row["pool"]])
-            prelim.sort(key=lambda r: (r["passes_gates"], r["score"], r["est_yield_1h_pct"]), reverse=True)
+            prelim.sort(
+                key=lambda r: (
+                    r["asym_pass"],
+                    r["passes_gates"],
+                    r["entry_trigger"] != "NONE",
+                    r["score"],
+                    r["est_yield_1h_pct"],
+                ),
+                reverse=True,
+            )
 
         if self.source == "live-meteora":
             now = time.time()

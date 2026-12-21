@@ -139,7 +139,43 @@ class TestScreener(unittest.TestCase):
             self.assertTrue(row_mono["passes_gates"])
             self.assertFalse(row_comp["fee_monopoly"])
             self.assertFalse(row_comp["passes_gates"])
+            self.assertFalse(row_comp["asym_pass"])
             self.assertLess(row_comp["score"], row_mono["score"])
+
+    def test_asym_filter_verdict_and_unverified_live_separation(self):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        os.environ["FARMER_OFFLINE"] = "1"
+        with tempfile.TemporaryDirectory() as td:
+            cfg = SettingsStore(Path(td)).load()
+            res = ActiveBinScreener().scan(cfg)
+            pools = res["pools"]
+
+            asym_syms = {p["symbol"] for p in pools if p["asym_pass"]}
+            self.assertIn("BROK", asym_syms)
+            self.assertIn("SKYNET", asym_syms)
+            self.assertNotIn("ETCHY", asym_syms)
+
+            brok = next(p for p in pools if p["symbol"] == "BROK")
+            self.assertIn(brok["verdict"], ("OPEN", "CAREFUL"))
+            self.assertGreaterEqual(len(brok["checklist"]), 3)
+
+            etchy = next(p for p in pools if p["symbol"] == "ETCHY")
+            self.assertEqual(etchy["verdict"], "SKIP")
+
+            # Live pool with unverified RugCheck stays fail-closed for LIVE (passes_gates=False)
+            # while still surfacing as asym_pass=True for paper/discovery radar.
+            skynet = parse_meteora_pool(sample_offline_pools()[0])
+            unverified_row = evaluate_pool(
+                skynet, cfg, siblings=[skynet], rug={"verified": False, "tax_pct": None}, sample=False
+            )
+            self.assertTrue(unverified_row["asym_pass"])
+            self.assertIn(unverified_row["verdict"], ("OPEN", "CAREFUL"))
+            self.assertFalse(unverified_row["passes_gates"])
+            self.assertIsNone(unverified_row["tax_pct"])
+            self.assertTrue(any(item["kind"] == "warn" for item in unverified_row["checklist"]))
 
 
 if __name__ == "__main__":

@@ -28,7 +28,7 @@ def check_page(browser, base, width, height, output):
     page.route("**/*", intercept)
     page.set_default_timeout(5000)
     page.goto(base)
-    page.wait_for_selector(".observation")
+    page.wait_for_selector(".quick-farm-btn")
     mobile = width < 640
 
     def layout():
@@ -67,16 +67,18 @@ def check_page(browser, base, width, height, output):
         assert not errors, errors
 
     assert "DRY-RUN" in page.inner_text("#modeMessage")
-    assert page.locator("#radarRoot tbody tr:first-child .observation").count() == 7
+    assert page.locator("#radarRoot tbody tr").count() >= 1
     assert page.locator("#dDryRun").is_disabled() and page.locator("#dDryRun").is_checked()
     assert page.locator(".refusal").is_visible()
     if output:
         page.screenshot(path=output / f"radar-{width}.png")
     layout()
     page.click("#columnToggle")
-    page.wait_for_selector(".quick-farm-btn")
+    page.wait_for_selector(".observation")
+    assert page.locator("#radarRoot tbody tr:first-child .observation").count() == 7
     layout()
     page.click("#columnToggle")
+    page.wait_for_selector(".quick-farm-btn")
     page.click("#btnSettings")
     layout()
     page.click("#closeSettingsBtn")
