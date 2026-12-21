@@ -1,58 +1,82 @@
-// Jupiter v1 swap helper — ONLY used when closing a Farmer task with `sell_to_sol=true`.
-// During active 1-bin farming, rebalances are strictly zero-swap (SOL <-> Token single-sided flips).
-import { createRequire } from "node:module";
 import { resilientFetch } from "./rpc.mjs";
+import { check, settle, WSOL } from "./safety.mjs";
 
-const require = createRequire(import.meta.url);
-const { VersionedTransaction } = require("@solana/web3.js");
+export async function jsonResponse(response) {
+  check(response.ok, "Jupiter HTTP " + response.status);
+  return response.json();
+}
 
-export const WSOL = "So11111111111111111111111111111111111111112";
+export function exitBps(pct, remainingPct) {
+  check(Number.isFinite(pct) && Number.isFinite(remainingPct)
+    && pct >= 0 && remainingPct >= 0 && remainingPct < 100, "No valid loss budget");
+  return Math.floor(Math.min(pct, remainingPct) * 100);
+}
+
+export function verifyQuote(q, mint, amount, minOut, bps) {
+  check(q?.inputMint === mint && q.outputMint === WSOL && q.swapMode === "ExactIn"
+    && BigInt(q.inAmount) === amount && BigInt(q.outAmount) > 0n
+    && q.slippageBps === bps && BigInt(q.otherAmountThreshold) >= minOut
+    && BigInt(q.otherAmountThreshold) >= BigInt(q.outAmount) * BigInt(10000 - bps) / 10000n,
+    "Exit quote violates loss budget or mint/amount");
+}
 
 export async function sellTokenToSol({
-  connection,
-  signer,
-  inputMint,
-  amountRaw,
-  slippagePct = 3,
-  priorityFeeSol = 0.00001,
-  dryRun = false,
+  connection, signer, inputMint, amountRaw, slippagePct, remainingPct, minOut,
+  priorityFeeSol, record, dryRun = true,
 }) {
-  const amt = BigInt(amountRaw || "0");
-  if (amt <= 0n || inputMint === WSOL) {
-    return { ok: true, skipped: true, outSol: 0, sig: null };
-  }
-  const slippageBps = Math.max(10, Math.round(Number(slippagePct) * 100));
-  const qUrl =
-    `https://lite-api.jup.ag/swap/v1/quote?inputMint=${inputMint}&outputMint=${WSOL}` +
-    `&amount=${amt.toString()}&slippageBps=${slippageBps}`;
-  const qRes = await resilientFetch(qUrl);
-  const quote = await qRes.json();
-  if (!quote || !quote.outAmount) {
-    return { ok: false, error: quote?.error || "Jupiter quote returned no route" };
-  }
-  const outSol = Number(quote.outAmount) / 1e9;
-  if (dryRun) {
-    return { ok: true, dryRun: true, outSol, sig: null };
-  }
-  const prioLamports = Math.max(1000, Math.round(Number(priorityFeeSol) * 1e9));
-  const sRes = await resilientFetch("https://lite-api.jup.ag/swap/v1/swap", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
+  const amount = BigInt(amountRaw);
+  check(amount > 0n && inputMint !== WSOL, "Invalid exit amount");
+  const slippageBps = exitBps(slippagePct, remainingPct);
+  const base = "https://lite-api.jup.ag/swap/v1/";
+  const params = new URLSearchParams({ inputMint, outputMint: WSOL, amount, slippageBps });
+  const quote = await jsonResponse(await resilientFetch(base + "quote?" + params));
+  verifyQuote(quote, inputMint, amount, minOut, slippageBps);
+  if (dryRun) return { ok: true, dryRun, outSol: Number(quote.outAmount) / 1e9 };
+  check(process.env.FARMER_OFFLINE !== "1" && signer && record, "Live swap disabled");
+  const build = await jsonResponse(await resilientFetch(base + "swap", {
+    method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      quoteResponse: quote,
-      userPublicKey: signer.publicKey.toBase58(),
-      wrapAndUnwrapSol: true,
-      dynamicComputeUnitLimit: true,
-      prioritizationFeeLamports: prioLamports,
+      quoteResponse: quote, userPublicKey: signer.publicKey.toBase58(),
+      wrapAndUnwrapSol: true, dynamicComputeUnitLimit: true,
+      prioritizationFeeLamports: Math.round(priorityFeeSol * 1e9),
     }),
+  }));
+  const { VersionedTransaction } = await import("@solana/web3.js");
+  const { default: bs58 } = await import("bs58");
+  const tx = VersionedTransaction.deserialize(Buffer.from(build.swapTransaction, "base64"));
+  const owner = signer.publicKey.toBase58();
+  check(tx.message.staticAccountKeys[0].equals(signer.publicKey)
+    && tx.message.header.numRequiredSignatures === 1, "Unexpected swap signer");
+  const fee = (await connection.getFeeForMessage(tx.message, "confirmed")).value;
+  check(Number.isSafeInteger(fee) && fee >= 0, "Missing swap cost");
+  verifyQuote(quote, inputMint, amount, minOut + BigInt(fee), slippageBps);
+  // Verify the actual versioned message against the quote before signing it.
+  const { PublicKey } = await import("@solana/web3.js");
+  const accounts = (await connection.getParsedTokenAccountsByOwner(signer.publicKey,
+    { mint: new PublicKey(inputMint) })).value;
+  const before = accounts.reduce((sum, a) => sum + BigInt(a.account.data.parsed.info.tokenAmount.amount), 0n);
+  const balance = BigInt(await connection.getBalance(signer.publicKey));
+  const addresses = [owner, ...accounts.map(a => a.pubkey.toBase58())];
+  const simulation = await connection.simulateTransaction(tx, {
+    sigVerify: false, commitment: "confirmed", accounts: { addresses, encoding: "base64" },
   });
-  const swapData = await sRes.json();
-  if (!swapData?.swapTransaction) {
-    return { ok: false, error: swapData?.error || "Jupiter swap build failed" };
-  }
-  const tx = VersionedTransaction.deserialize(Buffer.from(swapData.swapTransaction, "base64"));
+  check(simulation.value?.err === null, "Swap simulation failed");
+  verifySimulation(simulation.value.accounts, accounts.length, balance, before, amount,
+    minOut, BigInt(quote.otherAmountThreshold), BigInt(fee));
   tx.sign([signer]);
-  const sig = await connection.sendRawTransaction(tx.serialize(), { skipPreflight: false, maxRetries: 3 });
-  await connection.confirmTransaction(sig, "confirmed");
-  return { ok: true, outSol, sig };
+  const result = await settle({ connection, tx, signature: bs58.encode(tx.signatures[0]),
+    expiry: build.lastValidBlockHeight, owner, mint: inputMint, record, leg: "swap" });
+  check(result.token === -amount && result.sol - result.fee >= minOut, "Unexpected swap receipt");
+  return { ok: true, outSol: Number(result.sol) / 1e9, sig: result.sig };
+}
+
+export function verifySimulation(accounts, count, balance, before, amount, minOut, threshold, fee) {
+  check(accounts?.length === count + 1 && count > 0, "Incomplete swap simulation");
+  const after = accounts.slice(1).reduce((sum, account) => {
+    check(account?.data?.[1] === "base64", "Missing source token account");
+    return sum + Buffer.from(account.data[0], "base64").readBigUInt64LE(64);
+  }, 0n);
+  const proceeds = BigInt(accounts[0].lamports) - balance;
+  check(before - after === amount && proceeds >= minOut && proceeds + fee >= threshold,
+    "Simulated debit or exit value outside budget");
 }

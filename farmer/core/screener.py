@@ -151,8 +151,10 @@ def evaluate_pool(
     sol_price = float(parsed.get("sol_price_usd") or 150.0)
     chg_1h = float(dex.get("price_change_1h") or 0)
     chg_5m = float(dex.get("price_change_5m") or 0)
-    tax_pct = float(rug.get("tax_pct") or 0.0)
-    is_2022 = bool(rug.get("is_token_2022"))
+    verified_tax = (rug.get("verified") is True and rug.get("is_token_2022") is False
+                    and rug.get("tax_pct") == 0)
+    tax_pct = 0.0 if verified_tax else None
+    is_2022 = rug.get("is_token_2022")
 
     # Competing lower-fee pool check (Jupiter routes volume to cheaper liquid pools!)
     cheaper_tvl_min = float(scfg.get("cheaper_pool_tvl_threshold_usd", 10_000))
@@ -191,7 +193,7 @@ def evaluate_pool(
         onchain_near3_sol_eq=onchain_near3,
         onchain_near5_sol_eq=onchain_near5,
         crowding_ratio=crowding,
-        tax_pct=tax_pct,
+        tax_pct=tax_pct if verified_tax else 100.0,
         price_change_5m_pct=chg_5m,
         price_change_1h_pct=chg_1h,
         has_cheaper_pool=has_cheaper_pool,
@@ -204,6 +206,8 @@ def evaluate_pool(
 
     # Hard gates check (grounded in 97-campaign wallet DNA + Near-Bin IL Breakeven)
     reasons: list[str] = []
+    if not verified_tax:
+        reasons.append("Unknown transfer tax or unsupported token program")
     if m.fee_binstep_ratio < float(scfg.get("min_fee_binstep_ratio", 1.8)):
         reasons.append(f"ratio {m.fee_binstep_ratio:.2f}x < {scfg.get('min_fee_binstep_ratio', 1.8)}x")
     if scfg.get("require_fee_monopoly", True) and has_cheaper_pool:
@@ -263,6 +267,7 @@ def evaluate_pool(
         "vol_tvl_24h_pct": round((vol_24h / tvl * 100.0) if tvl > 0 else 0.0, 1),
         "price_change_5m": round(chg_5m, 2),
         "price_change_1h": round(chg_1h_eff, 2),
+        "tax_verified": verified_tax,
         "tax_pct": tax_pct,
         "is_token_2022": is_2022,
         "has_cheaper_pool": has_cheaper_pool,
@@ -413,6 +418,7 @@ class ActiveBinScreener:
                 p,
                 cfg,
                 dex=dex_map.get(p["token_mint"]),
+                rug={"tax_pct": 0.0, "is_token_2022": False, "verified": True} if offline else None,
                 siblings=by_mint.get(p["token_mint"]),
                 start_sol=start_sol,
             )

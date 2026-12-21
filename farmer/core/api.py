@@ -120,33 +120,25 @@ def dexscreener_tokens(mints: list[str]) -> dict[str, dict]:
 
 
 def rugcheck_summary(mint: str) -> dict:
-    """Best-effort Token-2022 transfer fee & risk summary from RugCheck (fail-open)."""
+    """Only a verified legacy SPL mint can be classified as tax free.
+
+    A risk summary alone cannot establish the token program or epoch fees.
+    """
+    unknown = {"tax_pct": None, "is_token_2022": None, "score": None,
+               "risks": [], "verified": False}
     try:
-        data = http_json(f"{RUGCHECK_BASE}/tokens/{mint}/report/summary", timeout=6.0, retries=1)
-        if not isinstance(data, dict):
-            return {"tax_pct": 0.0, "is_token_2022": False, "score": None, "risks": []}
-        risks = data.get("risks") or []
-        tax_pct = 0.0
-        is_2022 = False
-        for r in risks:
-            name = str(r.get("name") or "").lower()
-            desc = str(r.get("description") or "").lower()
-            if "transfer fee" in name or "token-2022" in name or "tax" in name:
-                is_2022 = True
-                val = str(r.get("value") or "")
-                num = "".join(ch for ch in val if ch.isdigit() or ch == ".")
-                if num:
-                    try:
-                        tax_pct = max(tax_pct, float(num))
-                    except ValueError:
-                        pass
-            elif "transfer fee" in desc:
-                is_2022 = True
-        return {
-            "tax_pct": tax_pct,
-            "is_token_2022": is_2022,
-            "score": data.get("score"),
-            "risks": [str(r.get("name") or "") for r in risks[:4]],
-        }
-    except Exception:
-        return {"tax_pct": 0.0, "is_token_2022": False, "score": None, "risks": []}
+        data = http_json(f"{RUGCHECK_BASE}/tokens/{urllib.parse.quote(mint, safe='')}/report",
+                         timeout=6.0, retries=1)
+        risks = data["risks"]
+        program = data["tokenProgram"]
+        if not mint or data.get("mint") != mint or not isinstance(risks, list):
+            return unknown
+        names = [str(r["name"]) for r in risks]
+        legacy = program == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        if not legacy or any("transfer fee" in n.lower() or "tax" in n.lower() for n in names):
+            return {**unknown, "risks": names[:4],
+                    "is_token_2022": True if program == "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" else None}
+        return {"tax_pct": 0.0, "is_token_2022": False, "verified": True,
+                "score": data.get("score"), "risks": names[:4]}
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError, OSError):
+        return unknown
