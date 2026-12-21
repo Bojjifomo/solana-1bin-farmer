@@ -10,6 +10,8 @@ Also supports custom OHLCV candle replay (from Meteora API or user JSON) and LOR
 from __future__ import annotations
 
 import math
+from collections import defaultdict
+from statistics import mean
 import random
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -137,7 +139,7 @@ def simulate_path(
     regime: str = "custom",
     params_label: str = "default",
 ) -> BacktestResult:
-    """Replay a 1-bin (or N-bin) strategy over a price series with exact fee/LVR/tax accounting."""
+    """Legacy synthetic price-only approximation, unsuitable for realized EV."""
     if not prices:
         raise ValueError("prices cannot be empty")
 
@@ -448,6 +450,8 @@ def run_strategy_matrix(
             details = [r.to_dict() for r in runs]
 
     return {
+        "model": "legacy_synthetic_gaussian",
+        "synthetic": True,
         "inputs": {
             "bin_step_bps": bin_step_bps,
             "base_fee_pct": base_fee_pct,
@@ -458,3 +462,226 @@ def run_strategy_matrix(
         "summaries": summaries,
         "optimal_regime_runs": details,
     }
+
+# Event replay uses the LP's side. Each row describes one filled bin, including
+# its pre-swap liquidity, actual LP fees after protocol share and allocated costs.
+
+
+def _amount(row, name, positive=False):
+    n = float(row[name])
+    if not math.isfinite(n) or n < 0 or (positive and not n):
+        raise ValueError(name)
+    return n
+
+
+def _cycle(events):
+    ordered = sorted(events, key=lambda e: (e["slot"], e["sequence"]))
+    first = ordered[0]
+    initial = _amount(first, "capital_sol", True)
+    start = _amount(first, "decision_ts")
+    mid = _amount(first, "start_mid", True)
+    score = _amount(first, "signal")
+    if _amount(first, "signal_ts") > start:
+        raise ValueError("future signal")
+    cash = peak = initial
+    tokens = drawdown = fees = costs = lvr = 0.0
+    locked = 0.0
+    last = known = start
+    seen = set()
+    for e in ordered:
+        key = (e["slot"], e["sequence"])
+        ts = _amount(e, "ts")
+        mark_ts = _amount(e, "markout_ts")
+        if (key in seen or ts < last or mark_ts < ts or e["side"] not in ("buy", "sell")
+                or not isinstance(e["bin_id"], int) or e["pool"] != first["pool"]):
+            raise ValueError("event order or identity")
+        seen.add(key)
+        total = _amount(e, "bin_supply", True)
+        share = _amount(e, "owned_supply", True) / total
+        if share > 1:
+            raise ValueError("share")
+        price = _amount(e, "bin_price", True)
+        quantity = _amount(e, "volume_token", True) * share
+        signed = quantity if e["side"] == "buy" else -quantity
+        fee = share * (_amount(e, "base_fee_sol") + _amount(e, "variable_fee_sol"))
+        cost = sum(_amount(e, k) for k in ("gas_sol", "priority_sol", "slippage_sol", "tax_sol"))
+        locked += _amount(e, "rent_paid_sol") - _amount(e, "rent_refund_sol")
+        if locked < -1e-9 or (e.get("terminal") and e is not ordered[-1]):
+            raise ValueError("inconsistent cycle or rent")
+        # Rent is carried separately until refunded. Include its net cost at settlement.
+        fees += fee
+        costs += cost
+        cash += fee - signed * price
+        tokens += signed
+        if tokens < -1e-9 or cash < -1e-9:
+            raise ValueError("insufficient inventory")
+        mark = _amount(e, "markout_price", True)
+        lvr += signed * (price - mark)
+        # Markouts are later labels. Only the contemporaneous mid drives this curve.
+        eq = cash + tokens * _amount(e, "mid", True) - costs
+        peak = max(peak, eq)
+        drawdown = max(drawdown, 100 * (1 - eq / peak))
+        known = max(known, mark_ts)
+        last = ts
+    if last <= start or ordered[-1].get("terminal") is not True:
+        raise ValueError("incomplete cycle")
+    # Mark remaining inventory once. LVR attribution overlaps realized inventory PnL.
+    end = _amount(ordered[-1], "mid", True)
+    costs += locked
+    net = cash + tokens * end - initial - costs
+    drawdown = max(drawdown, 100 * (1 - (initial + net) / peak))
+    return dict(mint=first["token_mint"], pool=first["pool"], start=start, end=last,
+                known=known, hours=(last-start)/3600, signal=score, net_sol=net,
+                fees_sol=fees, costs_sol=costs, markout_loss_sol=lvr, drawdown_pct=drawdown,
+                hold_sol=initial * (end/mid-1), no_trade_sol=0.0)
+
+
+def replay_tape(events):
+    """Snapshot-only tapes and malformed/incomplete cycles never earn synthetic PnL."""
+    groups = defaultdict(list)
+    rejected = []
+    snapshots = 0
+    sources = set()
+    for e in events:
+        if not isinstance(e, dict) or e.get("kind") != "swap":
+            snapshots += 1
+            continue
+        if not all(e.get(k) and isinstance(e[k], str) for k in ("token_mint", "cycle_id", "pool")):
+            rejected.append("missing identity")
+            continue
+        sources.add(bool(e.get("synthetic")))
+        groups[e["token_mint"], e["cycle_id"]].append(e)
+    if len(sources) > 1:
+        raise ValueError("Cannot mix synthetic and observed swaps")
+    cycles = []
+    for group in groups.values():
+        try:
+            cycles.append(_cycle(group))
+        except (KeyError, ValueError, TypeError, OverflowError) as exc:
+            rejected.append(str(exc))
+    return {"synthetic": True in sources, "status": "scored" if cycles else "unscorable", "cycles": sorted(cycles, key=lambda c: c["start"]),
+            "unscorable": rejected, "non_swap_rows": snapshots}
+
+
+def _percentile(values, p):
+    return sorted(values)[max(0, math.ceil(len(values)*p)-1)]
+
+
+def _metrics(rows):
+    if not rows:
+        return {"status": "unscorable", "count": 0}
+    def rates(sample):
+        total = sum(c["net_sol"] for c in sample)
+        return total / len(sample), total / sum(c["hours"] for c in sample)
+
+    clusters = defaultdict(list)
+    for c in rows:
+        clusters[c["mint"], int(c["start"] // 86400)].append(c)
+    blocks = list(clusters.values())
+    bounds = [None, None]
+    if len(blocks) >= 2:
+        rng = random.Random(42)
+        draws = [rates([c for block in rng.choices(blocks, k=len(blocks)) for c in block])
+                 for _ in range(500)]
+        bounds = [[_percentile(values, p) for p in (0.025, 0.975)] for values in zip(*draws)]
+    ev, hourly = rates(rows)
+    dd = [c["drawdown_pct"] for c in rows]
+    return dict(status="scored", count=len(rows), clusters=len(blocks), net_ev_cycle_sol=ev,
+                net_ev_hour_sol=hourly, cycle_ci95=bounds[0], hour_ci95=bounds[1],
+                p95_drawdown_pct=_percentile(dd, .95), p99_drawdown_pct=_percentile(dd, .99),
+                hold_ev_cycle_sol=mean(c["hold_sol"] for c in rows), no_trade_ev_cycle_sol=0.0)
+
+
+def validate_tape(events, window_sec=86400):
+    """Expanding walk-forward folds and nested mint holdouts with purged labels."""
+    if not math.isfinite(window_sec) or window_sec <= 0:
+        raise ValueError("window_sec")
+    report = replay_tape(events)
+    rows = report.pop("cycles")
+    report["all_cycles"] = _metrics(rows)
+    if not rows:
+        return report
+    windows = defaultdict(list)
+    origin = rows[0]["start"]
+    for row in rows:
+        windows[int((row["start"] - origin) // window_sec)].append(row)
+
+    def evaluate(held=None):
+        predictions = []
+        folds = []
+        for index, candidates in sorted(windows.items()):
+            cutoff = origin + index * window_sec
+            train = [r for r in rows if r["known"] < cutoff and r["mint"] != held]
+            test = [r for r in candidates if held is None or r["mint"] == held]
+            if not train or not test:
+                continue
+            # Fixed policy: screen at the median signal of prior resolved observations.
+            threshold = _percentile([r["signal"] for r in train], .5)
+            selected = [r for r in test if r["signal"] >= threshold]
+            predictions.extend(selected)
+            folds.append(dict(cutoff=cutoff, train_mints=sorted({r["mint"] for r in train}),
+                              trained_through=max(r["known"] for r in train), threshold=threshold,
+                              test_count=len(test), selected=len(selected), metrics=_metrics(selected)))
+        return {"folds": folds, **_metrics(predictions)}
+
+    report["walk_forward"] = evaluate()
+    report["loto"] = {m: evaluate(m) for m in sorted({c["mint"] for c in rows})}
+    report["validation_status"] = ("scored" if report["walk_forward"]["count"]
+                                   and all(f["count"] for f in report["loto"].values()) else "unscorable")
+    return report
+
+
+def stress_tape(seed=42, cycles=120):
+    """Synthetic sensitivity only. Toxic bursts couple jumps, dilution and landing delay."""
+    rng = random.Random(seed)
+    toxic = False
+    rows = []
+    for i in range(cycles):
+        toxic = rng.random() < (.75 if toxic else .12)
+        jump = min(.9, (rng.paretovariate(1.7) - 1) * (.08 if toxic else .005))
+        latency = rng.uniform(1.5, 4) if toxic else rng.uniform(.4, 1.5)
+        crowd = rng.uniform(2, 8) if toxic else rng.uniform(1, 2)
+        ts = 3600 * i
+        entry = 1.0
+        mark = entry * (1 - jump - .002 * latency)
+        for leg in (0, 1):
+            price = mark if leg else entry
+            at = ts + latency + 60 * leg
+            rows.append(dict(kind="swap", synthetic=True, pool=f"P{i%5}", token_mint=f"M{i%5}",
+                             cycle_id=str(i), slot=i*1000 + leg*150, sequence=0, bin_id=-leg,
+                             decision_ts=ts, signal_ts=ts, signal=1/crowd, ts=at, capital_sol=1,
+                             start_mid=entry, mid=price, markout_price=mark, markout_ts=at+10,
+                             bin_price=price, volume_token=1, bin_supply=crowd, owned_supply=1,
+                             base_fee_sol=.01*price, variable_fee_sol=(.005 if toxic else 0)*price,
+                             gas_sol=.000005, priority_sol=.00001*latency, tax_sol=0,
+                             slippage_sol=.001*latency if leg else 0, rent_paid_sol=.0419 if not leg else 0,
+                             rent_refund_sol=.0419 if leg else 0, side="sell" if leg else "buy",
+                             terminal=bool(leg), latency_sec=latency, toxic=toxic))
+    return rows
+
+def main():
+    """Offline analysis of explicit JSONL paths or a separate synthetic stress run."""
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("files", nargs="*")
+    parser.add_argument("--stress", action="store_true")
+    parser.add_argument("--window-sec", type=int, default=86400)
+    args = parser.parse_args()
+    if bool(args.files) == args.stress:
+        parser.error("Provide JSONL paths or --stress")
+
+    def events():
+        for path in args.files:
+            with open(path, encoding="utf-8") as stream:
+                for line in stream:
+                    if line.strip():
+                        yield json.loads(line)
+
+    print(json.dumps(validate_tape(stress_tape() if args.stress else events(), args.window_sec),
+                     indent=2, allow_nan=False))
+
+
+if __name__ == "__main__":
+    main()

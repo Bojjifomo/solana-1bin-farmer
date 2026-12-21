@@ -45,3 +45,59 @@ FARMER_OFFLINE=1 python3 -m unittest discover -s farmer/tests -v
 node --check farmer/executor/farmer_tx.mjs
 node --check farmer/web/app.js
 ```
+
+## Safety and research workflow
+
+Paper mode remains the default. Price-only simulations earn zero fees. Live writes require
+explicit `FARMER_LIVE=1`, a verified legacy SPL mint, an enabled live task with a negative
+stop loss, and the executor dependencies. Offline mode vetoes execution. Use one process
+and a dedicated wallet without existing WSOL accounts. Keep the dashboard on loopback.
+If a task shows `requires_attention`, stop automatic actions and reconcile every signature,
+position and mint delta against confirmed transaction metadata, including partially completed
+legs. Records are in the selected data directory under `intents/<operation_id>.jsonl`.
+Do not delete those records or reopen a position based solely on blockhash expiry.
+A failed swap can leave unsold inventory after the position closes.
+
+### Passive observation on a Mac mini
+
+Install the executor dependencies per Quick Start for read-only depth. In the local
+settings overlay (`data/settings.json` by default), merge `{"recorder":{"enabled":true}}`.
+Leave live mode off. Run `python3 -m farmer web --host 127.0.0.1` with access to the market
+APIs and RPC. Offline mode always disables recording. Sample 3–7 days before reviewing
+coverage and missingness. Daily files use UTC under `data/tape/`. The recorder samples at
+scan cadence, so markouts use the first later scan at or beyond each horizon with actual
+elapsed seconds. Pending labels are in memory and expire on restart. Bins may be missing
+outside the inspected cohort. Scan times describe receipt of API data, not exchange latency.
+
+The risk thresholds and size model in `config.json` are adjustable assumptions.
+The modeled hourly return allocates a fraction of hourly volume to the target bid, applies
+its hypothetical share, subtracts protocol share, adverse markout, expected exit slippage,
+network fees, priority and rent carry. Rent principal is separately reserved. The minimum
+solves the lower break-even size including dilution. The crowding signal compares estimated
+ownership of the same target bin across ordered observations. Automatic crowding exits
+are opt-in. Flow toxicity is a heuristic from pair activity and observed venue share.
+
+### Replay and validation
+
+Run `FARMER_OFFLINE=1 python3 -m farmer.core.backtester --stress` for synthetic stress or
+`FARMER_OFFLINE=1 python3 -m farmer.core.backtester data/tape/*.jsonl fills.jsonl` for
+external decoded fills. Snapshots and later markouts alone are unscorable. Supply a separate
+JSONL row for each filled bin with the following fields. Use one distinct cycle ID per mint
+and campaign, normalized SOL per token prices and Unix seconds.
+
+- Identity and timing use `kind="swap"`, `token_mint`, `pool`, `cycle_id`, `slot`, `sequence`,
+  `bin_id`, `ts`, `decision_ts`, `signal_ts`, nonnegative `signal` (higher is better),
+  and `terminal=true` on the last event only.
+- Use `capital_sol`, `start_mid`, `mid`, `bin_price`, `volume_token`, LP `side` (buy or sell),
+  pre-swap `bin_supply` and `owned_supply`, `markout_ts` and `markout_price`.
+- Record total bin LP fees net of protocol share as `base_fee_sol` and `variable_fee_sol`.
+  Allocate task-specific `gas_sol` (excluding priority), `priority_sol`, `slippage_sol`,
+  `tax_sol`, `rent_paid_sol` and `rent_refund_sol` once each across the relevant events.
+  Include explicit zeros. Normalize accrued token fees to SOL at receipt. Markout loss
+  is diagnostic and does not get charged a second time against inventory PnL.
+
+Walk-forward validation fits the median signal threshold using only resolved prior cycles.
+LOTO repeats this for each previously unseen mint. EV/hour uses summed exposure hours.
+Confidence intervals resample mint-day blocks and are absent for fewer than two blocks.
+Drawdowns summarize individual cycles. Hold assumes token exposure from the decision mid.
+Small or selected samples cannot establish a profitable edge.

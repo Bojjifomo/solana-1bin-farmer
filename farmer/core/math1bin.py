@@ -260,3 +260,119 @@ def evaluate_limits(
                 f"TSL hit (peak {peak_pnl_pct:+.2f}%, now {pnl_pct:+.2f}% <= {floor:+.2f}%)",
             )
     return False, ""
+
+def microstructure(pool, dex, chain, cfg, capital, now):
+    """Compute observed features and a one-hour sensitivity at the proposed SOL size."""
+    import math
+
+    def number(value):
+        try:
+            n = float(value)
+            return n if math.isfinite(n) and n >= 0 else None
+        except (ValueError, TypeError):
+            return None
+
+    settings = cfg.get("microstructure", {})
+    farmer = cfg.get("farmer", {})
+    reasons = []
+    verified = bool(chain.get("ok") and chain.get("pool") == pool["pool"]
+                    and chain.get("tokenMint") == pool["token_mint"]
+                    and chain.get("binStep") == pool["bin_step_bps"])
+    chain = chain if verified else {}
+    sign = -1 if chain.get("solIsX") else 1
+    bins = {sign * b["offset"]: b for b in chain.get("bins", [])
+            if isinstance(b, dict) and isinstance(b.get("offset"), int)}
+    target, w2, w3 = [number(bins.get(i, {}).get("totalSolEq")) for i in (-1, -2, -3)]
+    active = number(bins.get(0, {}).get("totalSolEq"))
+    sol = number(bins.get(0, {}).get("solAmt"))
+    wall = (w2 + w3) / target if target and w2 is not None and w3 is not None else None
+    skew = 100 * sol / active if active and sol is not None and sol <= active else None
+    air = None if wall is None else wall < 1 or min(w2, w3) < target * 0.1
+    if wall is None or skew is None:
+        reasons.append("Unverified or incomplete bin depth")
+    if air:
+        reasons.append("Air pocket below bid")
+    if skew is not None and skew < 10:
+        reasons.append("Active SOL depleted")
+
+    base = number(chain.get("baseFeePct"))
+    effective = number(chain.get("effectiveFeePct"))
+    accumulator = number(chain.get("volatilityAccumulator"))
+    variable = None
+    source = "unknown"
+    if base is not None and effective is not None and base <= effective <= 10:
+        variable, source = effective - base, "sdk_estimate"
+    elif accumulator is not None and base is not None and number(chain.get("variableFeeControl")) is not None:
+        # SDK integer ceiling in 1e-9 fee units, capped at 10%. Raw snapshot before decay.
+        numerator = int(chain["variableFeeControl"]) * (int(accumulator) * chain["binStep"]) ** 2
+        effective = min(10, base + ((numerator + 10**11 - 1) // 10**11) / 10**7)
+        variable, source = effective - base, "accumulator_estimate"
+    else:
+        effective = None
+        reasons.append("Variable fee unknown")
+    if base is not None and abs(base - pool["base_fee_pct"]) > 0.01:
+        reasons.append("Base fee disagreement")
+
+    flow = dex.get("pool_flow", {}).get(pool["pool"], {})
+    buys, sells, vol = [number(flow.get(k)) for k in ("buys", "sells", "volume")]
+    total = number(dex.get("agg_vol_5m"))
+    symmetry = average = concentration = toxicity = None
+    if buys is not None and sells is not None and buys + sells and vol and total and vol <= total:
+        symmetry = 1 - abs(buys - sells) / (buys + sells)
+        average = vol / (buys + sells)
+        concentration = vol / total
+        # Heuristic only. A few large, directional trades and more alternative routes raise risk.
+        toxicity = round(100 * (0.6 * (1 - symmetry) + 0.25 * min(1, average / 1000)
+                                + 0.15 * (1 - concentration)), 2)
+        if toxicity >= settings.get("max_toxicity", 75):
+            reasons.append("Toxic flow proxy")
+    else:
+        reasons.append("Missing pool flow")
+
+    stamps = [number(t) for t in (chain.get("observedAt"), dex.get("observed_at"), pool.get("observed_at"))]
+    oldest = min(stamps) if all(stamps) and max(stamps) <= now else None
+    age = now - oldest if oldest else None
+    if age is None or age > settings.get("max_age_sec", 120):
+        reasons.append("Stale or missing timestamps")
+    mid = number(chain.get("activePrice"))
+    ref = number(dex.get("price_usd"))
+    usd = number(pool.get("observed_sol_usd"))
+    price = (1 / mid if sign < 0 else mid) if mid else None
+    gap = 100 * abs(price * usd / ref - 1) if price and ref and usd else None
+    if gap is None or gap > settings.get("max_disagreement_pct", 4):
+        reasons.append("Missing or divergent reference price")
+
+    # One hour, one open, one two-leg rebalance and one close plus possible exit.
+    rent = settings.get("rent_reserve_sol", 0.0419)
+    fixed = (5 * settings.get("base_network_sol", 0.000005)
+             + 4 * farmer.get("meteora_priority_fee_sol", 0.00001)
+             + farmer.get("jupiter_priority_fee_sol", 0.00001)
+             + rent * settings.get("rent_carry_apr_pct", 10) / 100 / 8760)
+    protocol = number(chain.get("protocolFeePct"))
+    minimum = net = None
+    share = capital / (target + capital) if target and capital > 0 else None
+    if share and effective is not None and protocol is not None and protocol <= 100 and usd:
+        turnover = pool["vol_1h_usd"] * settings.get("target_volume_fraction", 0.01) / usd
+        edge = (effective * (1 - protocol / 100) / 100 - settings.get("adverse_markout_bps", 75) / 10000)
+        exit_cost = settings.get("exit_fraction", 0.25) * farmer.get("jupiter_slippage_pct", 3) / 100
+        # Solve turnover*edge*x/(target+x) - exit_cost*x - fixed >= 0.
+        b = turnover * edge - exit_cost * target - fixed
+        disc = b*b - 4 * exit_cost * fixed * target
+        if b > 0 and disc >= 0:
+            minimum = max(0.01, 2 * fixed * target / (b + math.sqrt(disc)))
+        net = (turnover * edge * share - exit_cost * capital - fixed) * 100 / capital
+    if minimum is None or capital < minimum or net <= 0:
+        reasons.append("Size uneconomic or cost inputs missing")
+
+    return dict(variable_fee_pct=variable, effective_fee_pct=effective, fee_source=source,
+                onchain_base_fee_pct=base, protocol_fee_pct=protocol, volatility_accumulator=accumulator,
+                variable_fee_control=chain.get("variableFeeControl"), decay_period=chain.get("decayPeriod"),
+                filter_period=chain.get("filterPeriod"), support_wall_ratio=wall, air_pocket_risk=air,
+                bin0_sol_share_pct=skew, depletion_risk=None if skew is None else skew < 10,
+                flow_symmetry=symmetry, avg_swap_usd=average, route_share=concentration,
+                toxicity_score=toxicity, buys_5m=buys, sells_5m=sells, source_gap_pct=gap,
+                data_age_sec=age, oldest_observation=oldest, price_sol=price, slot=chain.get("slot"),
+                slot_end=chain.get("slotEnd"), bin_share_pct=share * 100 if share else None,
+                size_sol=capital, active_tvl_sol=active, min_viable_sol=minimum, modeled_net_ev_hr_pct=net,
+                fixed_cost_sol=fixed, rent_reserve_sol=rent, refusal_reasons=reasons,
+                confidence="partial" if reasons else "observed", depth_verified=verified and skew is not None)

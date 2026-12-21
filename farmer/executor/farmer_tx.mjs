@@ -230,7 +230,10 @@ async function main() {
       const dlmm = await DLMM.create(conn, new PublicKey(pool));
       const lb = dlmm.lbPair;
       const solIsX = lb.tokenXMint.toBase58() === WSOL;
+      const observedAt = Date.now() / 1000;
+      const slot = await conn.getSlot("confirmed");
       const active = await dlmm.getActiveBin();
+      check(active.binId === lb.activeId, "Stale active bin");
       const around = await dlmm.getBinsAroundActiveBin(radius, radius);
       const xDec = Number(dlmm.tokenX.mint.decimals ?? 9);
       const yDec = Number(dlmm.tokenY.mint.decimals ?? 9);
@@ -246,6 +249,7 @@ async function main() {
         return {
           binId: bid,
           offset: bid - activeId,
+          supplyRaw: b.supply?.toString(),
           isActive: bid === activeId,
           solAmt,
           tokAmt,
@@ -253,7 +257,9 @@ async function main() {
           price,
         };
       });
-      const activeRow = binsOut.find(b => b.isActive) || binsOut[Math.floor(binsOut.length / 2)] || null;
+      const activeRow = binsOut.find(b => b.isActive);
+      check(activeRow, "Missing active bin");
+      const fees = dlmm.getFeeInfo();
       const neighbors = binsOut.filter(b => !b.isActive);
       const avgNeighborSol = neighbors.length
         ? neighbors.reduce((a, b) => a + b.totalSolEq, 0) / neighbors.length
@@ -266,6 +272,15 @@ async function main() {
         .reduce((a, b) => a + b.totalSolEq, 0);
       return {
         pool,
+        slot, observedAt,
+        slotEnd: await conn.getSlot("confirmed"),
+        volatilityAccumulator: lb.vParameters.volatilityAccumulator,
+        variableFeeControl: lb.parameters.variableFeeControl,
+        decayPeriod: lb.parameters.decayPeriod,
+        filterPeriod: lb.parameters.filterPeriod,
+        baseFeePct: Number(fees.baseFeeRatePercentage),
+        protocolFeePct: Number(fees.protocolFeePercentage),
+        effectiveFeePct: Number(dlmm.getDynamicFee()),
         binStep: Number(lb.binStep),
         activeBinId: activeId,
         activePrice: Number(active.pricePerToken || active.price || 0),
