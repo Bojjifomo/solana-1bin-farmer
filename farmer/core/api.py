@@ -47,17 +47,24 @@ def http_json(url: str, timeout: float = 12.0, retries: int = 2) -> Any:
 
 
 def list_sol_pools(page_size: int = 80, sort_by: str = "fee_tvl_ratio_24h:desc") -> list[dict]:
-    """Fetch top SOL-quoted Meteora DLMM pools."""
-    params = urllib.parse.urlencode(
-        {
-            "filter_by": f"(token_x_mint={SOL_MINT} || token_y_mint={SOL_MINT}) && tvl>=5000",
-            "sort_by": sort_by,
-            "page": 1,
-            "page_size": page_size,
-        }
-    )
-    data = http_json(f"{METEORA_BASE}/pools?{params}", timeout=15.0)
-    return list(data.get("data", []) if isinstance(data, dict) else [])
+    """Fetch top SOL-quoted Meteora DLMM pools (both token_y=SOL and token_x=SOL)."""
+    seen: dict[str, dict] = {}
+    for side, size in (("token_y", page_size), ("token_x", max(10, page_size // 4))):
+        params = urllib.parse.urlencode(
+            {
+                "filter_by": f"is_blacklisted=false && tvl>=5000 && {side}={SOL_MINT}",
+                "sort_by": sort_by,
+                "page": 1,
+                "page_size": size,
+            }
+        )
+        data = http_json(f"{METEORA_BASE}/pools?{params}", timeout=15.0)
+        rows = list(data.get("data", []) if isinstance(data, dict) else [])
+        for row in rows:
+            addr = str(row.get("address") or "")
+            if addr and addr not in seen:
+                seen[addr] = row
+    return list(seen.values())
 
 
 def get_pool(address: str) -> dict:
