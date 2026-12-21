@@ -7,6 +7,7 @@ import tempfile
 import threading
 import unittest
 import urllib.request
+import urllib.error
 from pathlib import Path
 
 from farmer.web.server import create_server
@@ -37,6 +38,36 @@ class TestWebServer(unittest.TestCase):
         )
         with urllib.request.urlopen(req, timeout=5) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def test_offline_live_veto_and_additive_fields(self):
+        _, status = self._req("/api/status")
+        self.assertFalse(status["live_enabled"])
+        _, settings = self._req("/api/settings")
+        self.assertIs(settings["settings"]["farmer"]["default_dry_run"], True)
+        _, result = self._req("/api/screener")
+        row = result["pools"][0]
+        for field in ("effective_fee_pct", "support_wall_ratio", "air_pocket_risk", "bin0_sol_share_pct",
+                      "flow_symmetry", "route_share", "data_age_sec", "modeled_net_ev_hr_pct"):
+            self.assertIn(field, row)
+            self.assertIsNone(row[field])
+        with self.assertRaises(urllib.error.HTTPError) as refused:
+            self._req("/api/tasks/create", "POST", {"pool": row["pool"], "dry_run": False})
+        self.assertEqual(refused.exception.code, 400)
+        self.assertFalse(self.runtime.engine.tasks)
+        _, report = self._req("/api/backtest", "POST", {"mode": "tape", "events": [row]})
+        self.assertEqual(report["status"], "unscorable")
+
+    def test_reconciliation_is_visible_and_blocks_actions(self):
+        _, data = self._req("/api/tasks/create", "POST", {"pool": "test"})
+        task = self.runtime.engine.get_task(data["task"]["task_id"])
+        task.status = "requires_attention"
+        _, status = self._req("/api/status")
+        self.assertIn(task.task_id, status["requires_attention"])
+        for action in ("resume", "simulate", "close"):
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                self._req(f"/api/tasks/{task.task_id}/{action}", "POST", {})
+            self.assertEqual(refused.exception.code, 400)
+        self.assertEqual(task.status, "requires_attention")
 
     def test_full_api_workflow(self):
         code, st = self._req("/api/status")

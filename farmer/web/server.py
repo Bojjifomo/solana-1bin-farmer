@@ -15,7 +15,7 @@ from typing import Any
 
 from .. import __version__
 from ..core import api, node_bridge, notify
-from ..core.backtester import run_strategy_matrix
+from ..core.backtester import run_strategy_matrix, stress_tape, validate_tape
 from ..core.engine import FarmerEngine
 from ..core.journal import JournalStore
 from ..core.screener import ActiveBinScreener
@@ -31,7 +31,8 @@ class AppRuntime:
         self.settings = SettingsStore(self.data_dir)
         self.journal = JournalStore(self.data_dir)
         self.engine = FarmerEngine(self.data_dir, self.journal)
-        self.screener = ActiveBinScreener()
+        self.screener = ActiveBinScreener(self.data_dir)
+        self._scan_lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._daemon_thread: threading.Thread | None = None
         self._watch_path = self.data_dir / "watchlist.json"
@@ -71,8 +72,18 @@ class AppRuntime:
         self._stop_evt.set()
 
     def scan_now(self, inspect_onchain: bool = False) -> dict[str, Any]:
+        with self._scan_lock:
+            return self._scan(inspect_onchain)
+
+    def _scan(self, inspect_onchain):
         cfg = self.settings.load()
         result = self.screener.scan(cfg, inspect_onchain=inspect_onchain)
+
+        for row in result["pools"]:
+            try:
+                self.engine.observe_crowding(row, cfg)
+            except (ValueError, RuntimeError):
+                self.push_feed("ATTENTION", "Check crowding exit and position receipts")
 
         # Dispatch Telegram sniper alerts for high-conviction setups
         for row in self.screener.due_alerts(cfg):
@@ -83,11 +94,13 @@ class AppRuntime:
         if acfg.get("enabled"):
             min_score = float(acfg.get("min_score") or 72)
             for row in result.get("pools", []):
-                if not row.get("passes_gates") or float(row.get("score") or 0) < min_score:
+                if row.get("hard_bans") or not row.get("passes_gates") or float(row.get("score") or 0) < min_score:
                     continue
                 ok, _ = self.engine.can_auto_spawn(row["pool"], row["token_mint"], cfg)
                 if ok:
                     try:
+                        if acfg.get("dry_run") is False:
+                            row = self.screener.live_candidate(row["pool"], float(acfg.get("start_sol") or .25), cfg)
                         self.engine.create_task(
                             pool=row["pool"],
                             symbol=row["symbol"],
@@ -96,7 +109,7 @@ class AppRuntime:
                             base_fee_pct=float(row["base_fee_pct"]),
                             bins=int(acfg.get("bins") or 1),
                             start_sol=float(acfg.get("start_sol") or 0.25),
-                            dry_run=bool(acfg.get("dry_run", True)),
+                            dry_run=acfg.get("dry_run") is not False,
                             entry_price=float(row.get("token_price_usd") or 1.0),
                             active_bin_id=int(row.get("active_bin_id") or 0),
                             limits=(cfg.get("farmer") or {}).get("default_limits"),
@@ -137,24 +150,16 @@ class AppRuntime:
 
             # Live position: read on-chain active bin + position state
             if not offline and row.get("position_pubkey"):
-                st = node_bridge.run_executor(
-                    [
-                        "--action",
-                        "inspect_active_bin",
-                        "--pool",
-                        row["pool"],
-                        "--radius",
-                        "1",
-                    ],
-                    timeout=20,
-                )
+                st = node_bridge.run_executor([
+                    "--action", "position_state", "--pool", row["pool"],
+                    "--position", row["position_pubkey"],
+                ], timeout=20)
                 if st.get("ok"):
-                    self.engine.step_task(
-                        tid,
-                        new_active_bin_id=int(st.get("activeBinId") or row["active_bin_id"]),
-                        new_price=float(st.get("activePrice") or row["current_price"]),
-                        cfg=cfg,
-                    )
+                    try:
+                        self.engine.step_task(tid, new_active_bin_id=int(st["activeBinId"]),
+                                              new_price=float(st["activePrice"]), cfg=cfg, position=st)
+                    except (RuntimeError, ValueError):
+                        self.push_feed("ATTENTION", f"Review execution for task {tid}")
 
     def _loop(self) -> None:
         last_scan = time.time()
@@ -208,7 +213,7 @@ def make_handler(runtime: AppRuntime):
         def _serve_static(self, rel: str) -> None:
             rel = "index.html" if rel in ("", "/") else rel.lstrip("/")
             target = (WEB_DIR / rel).resolve()
-            if not str(target).startswith(str(WEB_DIR.resolve())) or not target.is_file():
+            if not target.is_relative_to(WEB_DIR.resolve()) or not target.is_file():
                 self._send_json({"ok": False, "error": "Not found"}, 404)
                 return
             mime, _ = mimetypes.guess_type(str(target))
@@ -217,6 +222,10 @@ def make_handler(runtime: AppRuntime):
             self.send_header("Content-Type", f"{mime or 'application/octet-stream'}; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Security-Policy",
+                             "default-src 'self'; connect-src 'self'; img-src 'self'; "
+                             "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(data)
 
@@ -234,6 +243,9 @@ def make_handler(runtime: AppRuntime):
                         "ok": True,
                         "version": __version__,
                         "offline": os.environ.get("FARMER_OFFLINE") == "1",
+                        "live_enabled": (os.getenv("FARMER_LIVE") == "1" and os.getenv("FARMER_OFFLINE") != "1"
+                                         and exec_ok and bool(w.get("configured"))),
+                        "requires_attention": [t["task_id"] for t in tasks if t["status"] == "requires_attention"],
                         "executor_ready": exec_ok,
                         "executor_msg": exec_msg,
                         "wallet": w,
@@ -330,6 +342,10 @@ def make_handler(runtime: AppRuntime):
         def do_POST(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            origin = self.headers.get("Origin")
+            if origin and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host"):
+                self._send_json({"ok": False, "error": "Cross-origin action refused"}, 403)
+                return
             body = self._read_json()
 
             try:
@@ -348,6 +364,12 @@ def make_handler(runtime: AppRuntime):
                     return
 
                 if path == "/api/backtest":
+                    if body.get("mode") in ("stress", "tape"):
+                        events = stress_tape() if body["mode"] == "stress" else body.get("events", [])
+                        if not isinstance(events, list):
+                            raise ValueError("Expected an event list")
+                        self._send_json({"ok": True, **validate_tape(events)})
+                        return
                     res = run_strategy_matrix(
                         bin_step_bps=int(body.get("bin_step_bps") or 100),
                         base_fee_pct=float(body.get("base_fee_pct") or 2.0),
@@ -372,6 +394,15 @@ def make_handler(runtime: AppRuntime):
                         return
                     # Lookup metadata from screener if omitted
                     matched = next((r for r in runtime.screener.last_rows if r["pool"] == pool), {})
+                    dry_run = body.get("dry_run") is not False
+                    if not dry_run:
+                        matched = runtime.screener.live_candidate(pool, float(body.get("start_sol") or
+                                                               fcfg.get("default_start_sol", .5)), cfg)
+                        if matched.get("hard_bans"):
+                            raise ValueError(", ".join(ban["label"] for ban in matched["hard_bans"]))
+                        if body.get("token_mint", matched["token_mint"]) != matched["token_mint"]:
+                            raise ValueError("Live mint mismatch")
+                        body.update({k: matched[k] for k in ("symbol", "token_mint", "bin_step_bps", "base_fee_pct")})
                     task = runtime.engine.create_task(
                         pool=pool,
                         symbol=str(body.get("symbol") or matched.get("symbol") or "TOKEN"),
@@ -380,7 +411,7 @@ def make_handler(runtime: AppRuntime):
                         base_fee_pct=float(body.get("base_fee_pct") or matched.get("base_fee_pct") or 2.0),
                         bins=int(body.get("bins") or fcfg.get("default_bins", 1)),
                         start_sol=float(body.get("start_sol") or fcfg.get("default_start_sol", 0.5)),
-                        dry_run=bool(body.get("dry_run", fcfg.get("default_dry_run", True))),
+                        dry_run=dry_run,
                         entry_price=float(body.get("entry_price") or matched.get("token_price_usd") or 1.0),
                         active_bin_id=int(body.get("active_bin_id") or matched.get("active_bin_id") or 0),
                         limits=body.get("limits") or fcfg.get("default_limits"),
@@ -431,6 +462,8 @@ def make_handler(runtime: AppRuntime):
                         if not task:
                             self._send_json({"ok": False, "error": "Task not found"}, 404)
                             return
+                        if not task.dry_run or task.status != "RUNNING":
+                            raise ValueError("Simulation requires a running paper task")
                         direction = str(body.get("direction") or "pingpong")
                         step_frac = task.bin_step_bps / 10_000.0
                         now_ts = time.time() + task.rebalance_delay_sec + 1
