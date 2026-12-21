@@ -23,6 +23,8 @@ def executor_ready() -> tuple[bool, str]:
 
 
 def run_executor(args: list[str], timeout: int = 90) -> dict[str, Any]:
+    if os.environ.get("FARMER_OFFLINE") == "1":
+        return {"ok": False, "error": "Offline executor disabled"}
     ok, reason = executor_ready()
     if not ok:
         return {"ok": False, "error": reason}
@@ -37,18 +39,19 @@ def run_executor(args: list[str], timeout: int = 90) -> dict[str, Any]:
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        return {"ok": False, "error": f"executor timed out after {timeout}s"}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": "confirmation_unknown"}
+    except OSError:
+        return {"ok": False, "error": "Executor unavailable"}
 
     lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip().startswith("{")]
     if lines:
         try:
-            return json.loads(lines[-1])
+            result = json.loads(lines[-1])
+            if isinstance(result, dict) and (not proc.returncode or not result.get("ok")):
+                return result
         except json.JSONDecodeError:
             pass
-    err = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-    return {"ok": False, "error": err[-400:]}
+    return {"ok": False, "error": "confirmation_unknown"}
 
 
 def inspect_active_bin(pool: str, radius: int = 3) -> dict[str, Any]:

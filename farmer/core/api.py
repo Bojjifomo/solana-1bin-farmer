@@ -104,7 +104,17 @@ def dexscreener_tokens(mints: list[str]) -> dict[str, dict]:
             agg_6h = sum(float((p.get("volume") or {}).get("h6") or 0) for p in pairs)
             agg_24h = sum(float((p.get("volume") or {}).get("h24") or 0) for p in pairs)
             created_ms = min((int(p.get("pairCreatedAt") or 0) for p in pairs if p.get("pairCreatedAt")), default=0)
+            flow = {}
+            for pair in pairs:
+                counts = (pair.get("txns") or {}).get("m5") or {}
+                if pair.get("pairAddress"):
+                    flow[pair["pairAddress"]] = {
+                        "buys": counts.get("buys"), "sells": counts.get("sells"),
+                        "volume": (pair.get("volume") or {}).get("m5"),
+                    }
             out[mint] = {
+                "observed_at": time.time(),
+                "pool_flow": flow,
                 "mcap_usd": float(best.get("marketCap") or best.get("fdv") or 0),
                 "price_usd": float(best.get("priceUsd") or 0),
                 "price_change_5m": float((best.get("priceChange") or {}).get("m5") or 0),
@@ -120,33 +130,34 @@ def dexscreener_tokens(mints: list[str]) -> dict[str, dict]:
 
 
 def rugcheck_summary(mint: str) -> dict:
-    """Best-effort Token-2022 transfer fee & risk summary from RugCheck (fail-open)."""
+    """Only a verified legacy SPL mint can be classified as tax free.
+
+    A risk summary alone cannot establish the token program or epoch fees.
+    """
+    unknown = {"tax_pct": None, "is_token_2022": None, "score": None,
+               "risks": [], "verified": False}
     try:
-        data = http_json(f"{RUGCHECK_BASE}/tokens/{mint}/report/summary", timeout=6.0, retries=1)
-        if not isinstance(data, dict):
-            return {"tax_pct": 0.0, "is_token_2022": False, "score": None, "risks": []}
-        risks = data.get("risks") or []
-        tax_pct = 0.0
-        is_2022 = False
-        for r in risks:
-            name = str(r.get("name") or "").lower()
-            desc = str(r.get("description") or "").lower()
-            if "transfer fee" in name or "token-2022" in name or "tax" in name:
-                is_2022 = True
-                val = str(r.get("value") or "")
-                num = "".join(ch for ch in val if ch.isdigit() or ch == ".")
-                if num:
-                    try:
-                        tax_pct = max(tax_pct, float(num))
-                    except ValueError:
-                        pass
-            elif "transfer fee" in desc:
-                is_2022 = True
-        return {
-            "tax_pct": tax_pct,
-            "is_token_2022": is_2022,
-            "score": data.get("score"),
-            "risks": [str(r.get("name") or "") for r in risks[:4]],
-        }
-    except Exception:
-        return {"tax_pct": 0.0, "is_token_2022": False, "score": None, "risks": []}
+        data = http_json(f"{RUGCHECK_BASE}/tokens/{urllib.parse.quote(mint, safe='')}/report",
+                         timeout=8.0, retries=2)
+        if not isinstance(data, dict) or not mint or data.get("mint") != mint:
+            return unknown
+        raw_risks = data.get("risks")
+        # RugCheck returns `risks: null` on clean tokens with zero warnings.
+        if raw_risks is None:
+            risks = []
+        elif isinstance(raw_risks, list):
+            risks = raw_risks
+        else:
+            return unknown
+        program = data.get("tokenProgram")
+        if not program:
+            return unknown
+        names = [str(r["name"]) for r in risks if isinstance(r, dict) and "name" in r]
+        legacy = program == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+        if not legacy or any("transfer fee" in n.lower() or "tax" in n.lower() for n in names):
+            return {**unknown, "risks": names[:4],
+                    "is_token_2022": True if program == "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb" else None}
+        return {"tax_pct": 0.0, "is_token_2022": False, "verified": True,
+                "score": data.get("score"), "risks": names[:4]}
+    except (RuntimeError, ValueError, KeyError, TypeError, AttributeError, OSError):
+        return unknown

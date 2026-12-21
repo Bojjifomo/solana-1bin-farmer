@@ -41,7 +41,8 @@ class TestFarmerEngine(unittest.TestCase):
         self.assertEqual((task.lower_bin_id, task.upper_bin_id), (99, 99))
 
         # Tick 1: price drops to bin 99 -> enters OOR waiting (anti-whipsaw)
-        r1 = self.engine.step_task(task.task_id, new_active_bin_id=99, new_price=0.00198, now_ts=1000)
+        r1 = self.engine.step_task(task.task_id, new_active_bin_id=99, new_price=0.00198, now_ts=1000,
+            fill={"volume_sol": 10, "share": 0.1, "markout_bps": 5})
         self.assertEqual(r1["action"], "oor_waiting")
 
         # Tick 2: 6 seconds later still at bin 99 -> flips zero-swap to ASK_TOKEN [100..100]
@@ -49,14 +50,16 @@ class TestFarmerEngine(unittest.TestCase):
         self.assertEqual(r2["action"], "rebalanced_to_ask")
         t = self.engine.get_task(task.task_id)
         self.assertEqual(t.side, "ASK_TOKEN")
-        self.assertGreater(t.fees_earned_sol, 0.015)
+        self.assertAlmostEqual(t.fees_earned_sol, 0.02)
+        self.assertAlmostEqual(t.paper_markout_sol, 0.0005)
 
         # Top-up while in ASK_TOKEN should queue in pending_topup_sol
         self.engine.topup_sol(task.task_id, 0.5)
         self.assertAlmostEqual(self.engine.get_task(task.task_id).pending_topup_sol, 0.5)
 
         # Tick 3 & 4: price bounces back up to bin 100 -> flips zero-swap back to BID_SOL with stacked fees + top-up!
-        self.engine.step_task(task.task_id, new_active_bin_id=100, new_price=0.00200, now_ts=1020)
+        self.engine.step_task(task.task_id, new_active_bin_id=100, new_price=0.00200, now_ts=1020,
+            fill={"volume_sol": 10, "share": 0.1, "markout_bps": 5})
         r4 = self.engine.step_task(task.task_id, new_active_bin_id=100, new_price=0.00200, now_ts=1026)
         self.assertEqual(r4["action"], "rebalanced_to_bid")
         t = self.engine.get_task(task.task_id)

@@ -1,0 +1,136 @@
+"""Run with FARMER_OFFLINE=1 python3 scripts/check_layout.py (Playwright + Chromium)."""
+import os
+import shutil
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from playwright.sync_api import sync_playwright
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from farmer.web.server import create_server
+
+
+def check_page(browser, base, width, height, output):
+    page = browser.new_page(viewport={"width": width, "height": height}, service_workers="block")
+    errors = []
+    page.on("pageerror", lambda exc: errors.append(str(exc)))
+
+    def intercept(route):
+        if urlsplit(route.request.url).netloc != urlsplit(base).netloc:
+            errors.append("External request")
+            route.abort()
+        else:
+            route.continue_()
+
+    page.route("**/*", intercept)
+    page.set_default_timeout(5000)
+    page.goto(base)
+    page.wait_for_selector(".observation")
+    mobile = width < 640
+
+    def layout():
+        issues = page.evaluate("""() => {
+          const failures = [];
+          for (const node of document.querySelectorAll("button, input, select, a.btn, .workspace, .right, .bar, .top, dialog")) {
+            const rect = node.getBoundingClientRect();
+            if (!rect.width || !rect.height) continue;
+            if (node.matches("button, input, select, a.btn") && (rect.width < 44 || rect.height < 44))
+              failures.push([node.outerHTML.slice(0,80), rect.width, rect.height]);
+            if (!node.closest(".tablewrap") && (rect.right > innerWidth+1 || rect.left < -1))
+              failures.push(["overflow", node.className, rect.left, rect.right]);
+          }
+          // WCAG relative luminance after alpha composition across ancestor surfaces.
+          const rgba = color => color.match(/[0-9.]+/g).map(Number);
+          const blend = (bg, fg) => bg.map((v,i) => v+(fg[i]-v)*(fg[3] ?? 1));
+          const luminance = rgb => rgb.reduce((total, c, i) => {
+            const v = c/255;
+            return total + [0.2126,0.7152,0.0722][i]*(v<=.04045 ? v/12.92 : ((v+.055)/1.055)**2.4);
+          },0);
+          for (const el of document.querySelectorAll("body *")) {
+            if (!el.getClientRects().length || el.disabled || el.closest("svg")) continue;
+            if (!el.matches("input,select") && !Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim())) continue;
+            const layers = [];
+            for(let parent=el;parent;parent=parent.parentElement) layers.unshift(rgba(getComputedStyle(parent).backgroundColor));
+            const bg = layers.reduce(blend,[255,255,255]);
+            const fg = blend(bg,rgba(getComputedStyle(el).color));
+            const lo = Math.min(luminance(bg),luminance(fg));
+            const hi = Math.max(luminance(bg),luminance(fg));
+            if ((hi+.05)/(lo+.05) < 4.5) failures.push(["contrast",el.tagName,el.className,(hi+.05)/(lo+.05)]);
+          }
+          if (document.documentElement.scrollWidth > innerWidth) failures.push("page overflow");
+          return failures;
+        }""")
+        assert not issues, issues
+        assert not errors, errors
+
+    assert "DRY-RUN" in page.inner_text("#modeMessage")
+    assert page.locator("#radarRoot tbody tr:first-child .observation").count() == 7
+    assert page.locator("#dDryRun").is_disabled() and page.locator("#dDryRun").is_checked()
+    assert page.locator(".refusal").is_visible()
+    if output:
+        page.screenshot(path=output / f"radar-{width}.png")
+    layout()
+    page.click("#columnToggle")
+    page.wait_for_selector(".quick-farm-btn")
+    layout()
+    page.click("#columnToggle")
+    page.click("#btnSettings")
+    layout()
+    page.click("#closeSettingsBtn")
+    page.locator(".pool-select").first.click()
+    page.click("#launch")
+    page.wait_for_selector(".act-sim")
+    layout()
+    page.click(".act-sim")
+    page.wait_for_selector(".task-title .badge-ask")
+    page.click(".act-close")
+    page.wait_for_selector("#goRadarBtn")
+    nav = ".bottomnav" if mobile else ".topnav"
+    for view in ("journal", "backtest", "radar"):
+        page.click(f'{nav} [data-view="{view}"]')
+        if view == "backtest":
+            page.click("#stressTest")
+            page.wait_for_selector("#stressOutput:not(:empty)")
+        layout()
+    page.close()
+    print(f"PASS {width}x{height} radar, text contrast, settings, paper lifecycle, navigation, stress and same-origin requests")
+
+
+def main():
+    if os.getenv("FARMER_OFFLINE") != "1":
+        raise SystemExit("Requires FARMER_OFFLINE=1")
+    output = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    if output:
+        output.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory() as td, sync_playwright() as pw:
+        server, runtime = create_server("127.0.0.1", 0, Path(td), start_daemon=False)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
+            for width, height in [(390, 844), (1280, 800)]:
+                check_page(browser, base, width, height, output)
+            task = runtime.engine.create_task(pool="test", token_mint="test", symbol="Paused",
+                                              bin_step_bps=100, base_fee_pct=2)
+            task.status = "requires_attention"
+            task.last_error = "confirmation_unknown"
+            task.reconciliation = [{"state": "signed", "sig": "x"*88}]
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.goto(base)
+            page.wait_for_selector("#attention")
+            assert "confirmation_unknown" in page.inner_text("#attention")
+            page.click('.bottomnav [data-view="farmer"]')
+            assert not page.locator(".task-actions button").count()
+            print("PASS reconciliation lockout")
+            browser.close()
+        finally:
+            runtime.stop()
+            server.shutdown()
+            server.server_close()
+
+
+if __name__ == "__main__":
+    main()

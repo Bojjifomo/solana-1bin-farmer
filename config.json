@@ -1,4 +1,21 @@
 {
+  "recorder": {
+    "enabled": false,
+    "markout_seconds": [60, 300, 900]
+  },
+  "microstructure": {
+    "max_age_sec": 120,
+    "max_disagreement_pct": 4.0,
+    "max_toxicity": 75,
+    "crowding_exit_enabled": false,
+    "crowding_drop_pct": 50,
+    "rent_reserve_sol": 0.0419,
+    "rent_carry_apr_pct": 10,
+    "base_network_sol": 0.000005,
+    "target_volume_fraction": 0.08,
+    "adverse_markout_bps": 75,
+    "exit_fraction": 0.25
+  },
   "screener": {
     "min_fee_binstep_ratio": 1.8,
     "preferred_fee_binstep_ratio": 2.0,

@@ -18,6 +18,7 @@ class JournalStore:
     def record(self, entry: dict[str, Any]) -> dict[str, Any]:
         row = {
             "closed_at": int(time.time()),
+            "schema_version": 2,
             **entry,
         }
         with self.path.open("a", encoding="utf-8") as fh:

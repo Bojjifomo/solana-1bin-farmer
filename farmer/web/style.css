@@ -747,3 +747,110 @@ dialog.modal::backdrop { background: rgba(4, 6, 10, 0.78); }
   .btn, .input, .select, .chip { min-height: 44px; }
   .regime-grid { grid-template-columns: 1fr; }
 }
+
+/* Safety cockpit and observation columns */
+body { font-variant-numeric: tabular-nums; }
+.top { position: static; }
+.workspace.single { grid-template-columns: minmax(0, 1fr); }
+.right { top: 0; max-height: 100vh; overflow-wrap: anywhere; }
+.practicebar.live, #attention, .refusal {
+  border-bottom: 1px solid var(--red-border);
+  background: var(--red-bg);
+  color: var(--text);
+}
+#attention { padding: 12px 16px; overflow-wrap: anywhere; }
+#attention p { margin: 4px 0; }
+#attention strong, .refusal b { color: var(--red); }
+.refusal { margin-bottom: 12px; padding: 10px; border-left: 3px solid var(--red); }
+.field-row, .detail-grid { grid-template-columns: repeat(2, minmax(0,1fr)); }
+.field, .input, .select, .right, .detail-head > div { min-width: 0; }
+.input, .select { max-width: 100%; }
+.model-note { grid-column: 1/-1; font-size: 12px; }
+#stressOutput { padding: 12px 0; color: var(--text-secondary); }
+#radarRoot:not(.legacy) td, #radarRoot:not(.legacy) th { padding: 10px 7px; }
+#radarRoot .pool-name { flex-wrap: wrap; gap: 5px; }
+#radarRoot td:first-child { min-width: 160px; padding-left: 14px; }
+#radarRoot .pool-sub { white-space: nowrap; }
+#radarRoot strong { font-size: 13px; }
+#radarRoot .observation.neg .pool-sub { color: var(--red); }
+.pool-select {
+  background: none; border: 0; padding: 0;
+  font-size: 14px; cursor: pointer; font-weight: 700;
+  overflow-wrap: anywhere; text-align: left;
+}
+.pool-select:hover { color: var(--accent); }
+.watch-btn { cursor: pointer; padding: 0; font-size: 18px; }
+button, button.tab, button.btn, button.chip, .seg button, .check-lbl, .input, .select, a.btn {
+  min-height: var(--touch);
+  min-width: var(--touch);
+}
+.check-lbl input[type="checkbox"] {
+  margin: 0; width: var(--touch); height: var(--touch); flex-shrink: 0;
+  appearance: none; display: grid; place-items: center; cursor: pointer;
+}
+.check-lbl input[type="checkbox"]::before {
+  content: ""; width: 19px; height: 19px; font-weight: bold; border-radius: 4px;
+  text-align: center; line-height: 19px; border: 1px solid var(--muted);
+}
+.check-lbl input[type="checkbox"]:checked::before {
+  content: "✓"; color: var(--primary-ink); background: var(--green); border-color: var(--green);
+}
+.check-lbl input:disabled { cursor: default; }
+#scanMeta { font-size: 11px; }
+#modeSeg, #winSeg { flex-wrap: wrap; }
+#stressOutput, .regime-item, .task-row, .act-row { overflow-wrap: anywhere; }
+@media (min-width: 1021px) and (max-width: 1450px) {
+  .top .stat { display: flex; flex-direction: column; }
+  .top .stat b { margin: 0; }
+  .top .stat:nth-of-type(3), .top .stat:nth-of-type(4) { display: none; }
+  #regimeChip { display: none; }
+  .workspace:not(.single) { grid-template-columns: minmax(0,1fr) 330px; }
+  #radarRoot:not(.legacy) th { letter-spacing: 0; }
+}
+@media (max-width: 1020px) {
+  .workspace { grid-template-columns: minmax(0,1fr); }
+  .right { max-height: none; }
+}
+@media (max-width: 740px) {
+  .top { gap: 6px; padding: 6px 12px; }
+  .top .brand small, #regimeChip, #walletChip, #modeChip { display: none; }
+  .bar { padding: 8px 12px; }
+  .bar .title { font-size: 13px; }
+  .bar .spacer { display: none; }
+  .practicebar { padding: 8px 12px; }
+  #modeSeg { order: 3; width: 100%; }
+  #modeSeg button { padding: 0 3px; font-size: 11px; flex: auto; }
+  #winSeg { margin-left: auto; }
+  .bar.filters { padding: 8px 12px; gap: 5px; justify-content: space-between; }
+  #qSearch { width: 100%; }
+  #columnToggle { padding: 0 6px; }
+  #radarRoot:not(.legacy) table, #radarRoot:not(.legacy) tbody { display: block; }
+  #radarRoot:not(.legacy) thead { display: none; }
+  #radarRoot:not(.legacy) tr {
+    display: grid; padding: 8px 12px 14px; gap: 6px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    border-top: 1px solid var(--line-strong);
+  }
+  #radarRoot:not(.legacy) td { display: block; padding: 0; border: 0; text-align: left; }
+  #radarRoot:not(.legacy) td:first-child {
+    grid-column: 1/-1; border-bottom: 1px solid var(--line); padding-bottom: 8px;
+  }
+  #radarRoot:not(.legacy) td:first-child .pool-name { gap: 9px; }
+  #radarRoot:not(.legacy) .pool-sub { font-size: 11px; white-space: normal; }
+  #radarRoot .observation::before {
+    content: attr(data-label); display: block; font: 11px/1.8 var(--sans); color: var(--text-secondary);
+  }
+  #radarRoot .observation { overflow-wrap: anywhere; }
+  #radarRoot .observation:last-child { grid-column: span 2; }
+  .toast, .actpanel { bottom: 62px; }
+  .toast { width: calc(100% - 24px); }
+  .modal-body { max-height: 60vh; }
+  .task-actions { gap: 4px; }
+  .task-actions .btn { padding: 0 7px; }
+  .check-lbl { gap: 2px; }
+  .field-row input { width: 100%; }
+  .plan-form { padding-bottom: 14px; }
+}
+.attn-item + .attn-item { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.attn-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.attn-actions .btn { min-height: 44px; }
