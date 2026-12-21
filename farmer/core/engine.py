@@ -213,6 +213,7 @@ class FarmerEngine:
             raise ValueError("Reconcile the pending operation first")
         if os.getenv("FARMER_OFFLINE") == "1" or os.getenv("FARMER_LIVE") != "1":
             raise ValueError("Explicit FARMER_LIVE=1 required outside offline mode")
+        existed = task.task_id in self.tasks
         previous = task.status
         task.operation_id = uuid.uuid4().hex
         path = self.data_dir / "intents" / (task.operation_id + ".jsonl")
@@ -230,8 +231,20 @@ class FarmerEngine:
             res = node_bridge.run_executor(args + ["--live", "--mint", task.token_mint,
                                                    "--intent", str(path.resolve())])
             self._read_receipts(task)
+            signed = [r["sig"] for r in task.reconciliation if r.get("state") == "signed"]
+            refused = [r["sig"] for r in task.reconciliation if r.get("state") == "preflight_refused"]
+            if (not res.get("ok") and res.get("preSend") is True
+                    and (len(signed) == 0 or (len(signed) == len(refused) and set(signed) == set(refused)))):
+                err_msg = str(res.get("error") or "Execution refused before submission")
+                if not existed:
+                    self.tasks.pop(task.task_id, None)
+                else:
+                    task.status = previous
+                    task.last_error = err_msg
+                    task.add_event("PREFLIGHT", err_msg)
+                self._save()
+                raise ValueError(err_msg)
             settled = [r for r in task.reconciliation if r["state"] == "settled"]
-            signed = [r["sig"] for r in task.reconciliation if r["state"] == "signed"]
             if signed != [r["sig"] for r in settled] or len(signed) != len(set(signed)):
                 raise ValueError("Unresolved or repeated signature")
             if args[1] != "open_bid":
@@ -264,6 +277,13 @@ class FarmerEngine:
                     or (args[1] != "close_task" and not res.get("position"))
                     or (args[1] == "close_task" and not res.get("swap", {}).get("ok"))):
                 raise ValueError("Reconciliation required")
+        except ValueError:
+            if task.status != "requires_attention" or task.task_id not in self.tasks:
+                raise
+            self._read_receipts(task)
+            task.add_event("ATTENTION", "Check signatures and positions before any further action")
+            self._save()
+            raise RuntimeError("confirmation_unknown: reconciliation required")
         except Exception as exc:
             self._read_receipts(task)
             task.add_event("ATTENTION", "Check signatures and positions before any further action")
@@ -400,6 +420,34 @@ class FarmerEngine:
             task.status = "RUNNING"
             task.updated_at = int(time.time())
             task.add_event("START", "Rebalancing resumed")
+            self._save()
+            return task
+
+    def reconcile_task(self, task_id: str, *, resolution: str = "pause", note: str = "") -> FarmerTask:
+        """Record explicit operator verification to release a requires_attention lock.
+        Never retries a transaction or auto-resumes live execution."""
+        if resolution not in ("pause", "close"):
+            raise ValueError("resolution must be 'pause' or 'close'")
+        with self._lock:
+            task = self.tasks.get(task_id)
+            if not task:
+                raise KeyError("Task not found")
+            if task.status != "requires_attention":
+                raise ValueError("Task does not require reconciliation")
+            now = int(time.time())
+            clean_note = str(note or "").strip()[:160]
+            task.last_error = ""
+            task.oor_since_ts = None
+            task.updated_at = now
+            if resolution == "close":
+                task.status = "CLOSED"
+                task.closed_at = now
+                task.close_reason = f"Reconciled: {clean_note}" if clean_note else "Operator reconciled (closed)"
+                task.add_event("RECONCILED", task.close_reason)
+            else:
+                task.status = "STOPPED"
+                msg = f"Operator reconciled (paused): {clean_note}" if clean_note else "Operator reconciled (paused)"
+                task.add_event("RECONCILED", msg)
             self._save()
             return task
 
@@ -763,13 +811,23 @@ class FarmerEngine:
                     str(fcfg.get("jupiter_priority_fee_sol", 0.00001)),
                 ]
                 if do_sell:
+                    jup_slip = max(0.5, float(fcfg.get("jupiter_slippage_pct", 3.0)))
                     stop = float(task.stop_loss_pct or 0)
-                    if not -100 < stop < 0:
-                        raise ValueError("Set a valid max loss before selling")
-                    floor = (task.initial_sol * (1 + stop / 100) + task.tx_costs_sol
-                             - task.pending_sol - task.pending_topup_sol)
-                    args.extend(["--sell-to-sol", "--remaining-pct", str(max(0, min(-stop, task.pnl_pct - stop))),
-                                 "--floor-lamports", str(max(0, math.ceil(floor * 1e9)))])
+                    has_valid_sl = -100 < stop < 0
+                    # If Stop-Loss is already breached or this is an emergency/manual red exit,
+                    # do NOT clamp slippage to 0 bps or enforce an unreachable pre-dump floor
+                    # (which would leave the user holding 100% of a dumping token after close!).
+                    # Jupiter's own slippageBps still guards against sandwiching off live market price.
+                    if has_valid_sl and task.pnl_pct > stop and not reason.startswith(("SL hit", "Anti-freefall")):
+                        remaining_pct = min(jup_slip, max(0.5, task.pnl_pct - stop))
+                        floor = (task.initial_sol * (1 + stop / 100) + task.tx_costs_sol
+                                 - task.pending_sol - task.pending_topup_sol)
+                        floor_lamports = max(0, math.ceil(floor * 1e9))
+                    else:
+                        remaining_pct = jup_slip
+                        floor_lamports = 0
+                    args.extend(["--sell-to-sol", "--remaining-pct", f"{remaining_pct:.4f}",
+                                 "--floor-lamports", str(floor_lamports)])
                 res = self._execute(task, args)
                 task.principal_sol = int(res["receivedSolRaw"]) / 1e9 + res["swap"]["outSol"]
                 if do_sell:

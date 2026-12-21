@@ -134,22 +134,42 @@ export function beginIntent(path, intent) {
   return { record, close: () => closeSync(fd) };
 }
 
-export async function reconcile(connection, sig, lastValidBlockHeight, attempts = 10) {
+export function isDefinitePreflightError(err) {
+  if (!err) return false;
+  const msg = `${err.message || ""} ${err.cause?.message || ""} ${JSON.stringify(err.logs || "")}`;
+  // AlreadyProcessed or transport/timeout errors are ambiguous, never definite pre-send refusals.
+  if (/already been processed|alreadyprocessed|timeout|timed out|socket|fetch failed|GOAWAY|ECONNRESET|429|502|503|504/i.test(msg)) {
+    return false;
+  }
+  return /simulation failed|custom program error|insufficient (funds|lamports)|blockhash not found|accountnotfound|invalid account data|slippage|exceededslippage|0x[0-9a-f]+/i.test(msg);
+}
+
+export async function reconcile(connection, sig, lastValidBlockHeight, attempts = 40, { raw = null, sleepFn = sleep } = {}) {
+  const forwardSteps = attempts > 4 ? new Set([4, 12]) : new Set();
   for (let i = 0; i < attempts; i++) {
-    if (i) await sleep(600);
+    if (i) await sleepFn(attempts > 4 ? 1000 : 600);
     const [status, height] = await Promise.allSettled([
       connection.getSignatureStatuses([sig], { searchTransactionHistory: true }),
       connection.getBlockHeight("confirmed"),
     ]);
     const s = status.value?.value?.[0];
     if (["confirmed", "finalized"].includes(s?.confirmationStatus)) {
-      const tx = await connection.getParsedTransaction(sig, {
-        commitment: "confirmed", maxSupportedTransactionVersion: 0,
-      });
-      if (tx?.meta && tx.transaction.signatures[0] === sig) return tx;
+      for (let r = 0; r < 3; r++) {
+        if (r) await sleepFn(500);
+        const tx = await connection.getParsedTransaction(sig, {
+          commitment: "confirmed", maxSupportedTransactionVersion: 0,
+        }).catch(() => null);
+        if (tx?.meta && tx.transaction.signatures[0] === sig) return tx;
+      }
     }
     // Expiration alone cannot disprove a landing before expiry.
     if (!s && height.value > lastValidBlockHeight) break;
+    // Bounded byte-identical re-forward of the exact same signed transaction on suspected packet drop.
+    if (!s && raw && forwardSteps.has(i) && (height.value == null || height.value <= lastValidBlockHeight)) {
+      try {
+        await connection.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 });
+      } catch {}
+    }
   }
   throw new Error("confirmation_unknown");
 }
@@ -160,12 +180,17 @@ export async function submitOnce(connection, raw, signed, record, attempts) {
   record({ ...signed, state: "signed" });
   try {
     await connection.sendRawTransaction(raw, { skipPreflight: false, maxRetries: 0 });
-  } catch {
-    // Even a lost send response must be resolved using the locally derived signature.
+  } catch (err) {
+    if (isDefinitePreflightError(err)) {
+      const reason = String(err?.message || "Preflight refused").slice(0, 180);
+      record({ sig, state: "preflight_refused", reason });
+      throw Object.assign(new Error(`Preflight refused: ${reason}`), { preSend: true, sig });
+    }
+    // Any transport/timeout/ambiguous send error must be resolved using the locally derived signature.
   }
   let tx;
   try {
-    tx = await reconcile(connection, sig, lastValidBlockHeight, attempts);
+    tx = await reconcile(connection, sig, lastValidBlockHeight, attempts, { raw });
   } catch {
     record({ sig, state: "confirmation_unknown" });
     throw new Error("confirmation_unknown");

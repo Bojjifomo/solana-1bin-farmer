@@ -120,3 +120,60 @@ test("priority fee uses the landed compute limit and rounds up", () => {
   assert.equal(priorityPaid([price, limit], 15001n), 10001);
   assert.equal(priorityPaid([price], 15001n), null);
 });
+
+test("definite preflight refusal returns preSend=true without locking or polling", async () => {
+  const { isDefinitePreflightError } = await import("../executor/rpc.mjs");
+  assert.equal(isDefinitePreflightError(new Error("Simulation failed: insufficient lamports")), true);
+  assert.equal(isDefinitePreflightError(new Error("Transaction already been processed")), false);
+  assert.equal(isDefinitePreflightError(new Error("fetch failed ETIMEDOUT")), false);
+
+  const c = {
+    sends: 0,
+    async sendRawTransaction() {
+      this.sends++;
+      throw new Error("Simulation failed: custom program error: 0x1771");
+    },
+    getBlockHeight: async () => 10,
+    getSignatureStatuses: async () => { throw new Error("should not poll after definite preflight refusal"); },
+  };
+  const events = [];
+  await assert.rejects(
+    submitOnce(c, Buffer.from([1, 2, 3]), signed, e => events.push(e), 3),
+    err => err.preSend === true && /Preflight refused/.test(err.message)
+  );
+  assert.equal(c.sends, 1);
+  assert.deepEqual(events.map(e => e.state), ["signed", "preflight_refused"]);
+});
+
+test("bounded byte-identical forwarding recovers dropped packet using same signature", async () => {
+  const { reconcile } = await import("../executor/rpc.mjs");
+  let polls = 0;
+  const forwarded = [];
+  const rawBytes = Buffer.from([9, 8, 7]);
+  const c = {
+    async sendRawTransaction(raw, opts) {
+      forwarded.push({ raw, skipPreflight: opts.skipPreflight });
+      return "known";
+    },
+    getBlockHeight: async () => 10,
+    async getSignatureStatuses() {
+      polls++;
+      return { value: [polls >= 6 ? { confirmationStatus: "confirmed" } : null] };
+    },
+    getParsedTransaction: async () => transaction(),
+  };
+  const tx = await reconcile(c, "known", 20, 8, { raw: rawBytes, sleepFn: async () => {} });
+  assert.equal(tx.meta.fee, 7);
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].raw, rawBytes);
+  assert.equal(forwarded[0].skipPreflight, true);
+});
+
+test("toBigIntFloor handles decimal SDK strings and sanitizeError redacts keys", async () => {
+  const { toBigIntFloor, sanitizeError } = await import("../executor/safety.mjs");
+  assert.equal(toBigIntFloor("123456.789"), 123456n);
+  assert.equal(toBigIntFloor("9007199254740995"), 9007199254740995n);
+  const redacted = sanitizeError(new Error("GET https://mainnet.helius-rpc.com/?api-key=secret123 failed"));
+  assert.ok(!redacted.includes("secret123"));
+  assert.ok(redacted.includes("api-key=REDACTED"));
+});

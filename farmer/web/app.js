@@ -110,11 +110,33 @@ function renderTopBar() {
   const panel = $("#attention");
   panel.hidden = !blocked.length;
   panel.innerHTML = blocked.map(t => `
-    <strong>Reconciliation required · ${esc(t.symbol)} · ${esc(t.last_error)}</strong>
-    <p>Trading paused. Verify the position and every signature before taking further action.</p>
-    <div>Task ${esc(t.task_id)} · Position ${esc(t.position_pubkey || "pending")} · Operation ${esc(t.operation_id)}</div>
-    ${(t.reconciliation || []).map(r => `<div class="mono">${esc(r.leg || r.action)} ${esc(r.state)} ${esc(r.sig)} ${esc(r.position)}
-      ${r.feeLamports != null ? esc(r.feeLamports) + " lamports" : ""}</div>`).join("")}`).join("");
+    <div class="attn-item">
+      <strong>Reconciliation required · ${esc(t.symbol)} · ${esc(t.last_error)}</strong>
+      <p>Trading paused. Verify the position and every signature on-chain before releasing this lock.</p>
+      <div>Task ${esc(t.task_id)} · Position ${esc(t.position_pubkey || "pending")} · Operation ${esc(t.operation_id)}</div>
+      ${(t.reconciliation || []).map(r => `<div class="mono">${esc(r.leg || r.action)} ${esc(r.state)} ${esc(r.sig)} ${esc(r.position)}
+        ${r.feeLamports != null ? esc(r.feeLamports) + " lamports" : ""}</div>`).join("")}
+      <div class="row attn-actions">
+        <button class="btn" type="button" data-reconcile="${esc(t.task_id)}" data-res="pause">Mark Reconciled (Pause)</button>
+        <button class="btn danger" type="button" data-reconcile="${esc(t.task_id)}" data-res="close">Mark Reconciled (Close)</button>
+      </div>
+    </div>`).join("");
+  panel.querySelectorAll("button[data-reconcile]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const tid = btn.dataset.reconcile;
+      const resolution = btn.dataset.res;
+      try {
+        await apiJson(`/api/tasks/${encodeURIComponent(tid)}/reconcile`, {
+          method: "POST",
+          body: JSON.stringify({ resolution, note: "Verified in cockpit" }),
+        });
+        toast(`Task ${tid} reconciled (${resolution})`);
+        await refreshAll();
+      } catch (e) {
+        toast(`Reconcile error: ${e.message}`);
+      }
+    });
+  });
   $("#nWatch").textContent = String(state.watchlist.size);
   const trigCount = (state.screener?.pools || []).filter(
     r => r.entry_trigger && r.entry_trigger !== "NONE" && !(r.hard_bans || []).length

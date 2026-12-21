@@ -96,3 +96,77 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual(task.pending_tok, 0)
         self.assertEqual(task.principal_sol, .5)
         self.assertAlmostEqual(task.tx_costs_sol, .00002 + .00002469)
+
+    def test_stop_loss_breached_close_uses_configured_slippage_and_zero_floor(self):
+        task = self.engine.create_task(**self.args)
+        task.dry_run = False
+        task.stop_loss_pct = -10.0
+        task.pnl_pct = -12.5
+        seen_args = []
+
+        def close(args):
+            seen_args.extend(args)
+            legs = [
+                dict(state="signed", sig="c1"),
+                dict(state="settled", sig="c1", leg="close", tokenRaw="100", solRaw="0", rentLamports=0, feeLamports=5000),
+                dict(state="signed", sig="s1"),
+                dict(state="settled", sig="s1", leg="swap", tokenRaw="-100", solRaw="430000000", rentLamports=0, feeLamports=5000),
+            ]
+            Path(args[args.index("--intent") + 1]).write_text("".join(json.dumps(r) + "\n" for r in legs))
+            return dict(ok=True, action="close_task", closeSignatures=["c1"], receivedSolRaw="0",
+                        receivedTokenRaw="100", tokenDecimals=6, feeLamports=10000, rentLamports=0,
+                        swap=dict(ok=True, sig="s1", outSol=.43))
+
+        with patch("farmer.core.engine.os.getenv", side_effect=lambda name: "1" if name == "FARMER_LIVE" else None), \
+                patch.object(node_bridge, "run_executor", side_effect=close):
+            closed = self.engine.close_task(task.task_id, reason="SL hit (-12.50% <= -10.0%)")
+        self.assertEqual(closed.status, "CLOSED")
+        self.assertEqual(float(seen_args[seen_args.index("--remaining-pct") + 1]), 3.0)
+        self.assertEqual(seen_args[seen_args.index("--floor-lamports") + 1], "0")
+
+    def test_presend_refusal_does_not_lock_task_or_pool(self):
+        with patch("farmer.core.engine.os.getenv", side_effect=lambda name: "1" if name == "FARMER_LIVE" else None), \
+                patch.object(api, "rugcheck_summary", return_value={"verified": True, "tax_pct": 0.0, "is_token_2022": False}), \
+                patch.object(node_bridge, "run_executor", return_value={"ok": False, "preSend": True, "error": "Wallet has 0.01 SOL"}):
+            with self.assertRaisesRegex(ValueError, "Wallet has 0.01 SOL"):
+                self.engine.create_task(**self.args, dry_run=False, limits={"stop_loss_pct": -10.0})
+        self.assertEqual(self.engine.list_tasks(include_closed=True), [])
+
+    def test_reconcile_task_releases_attention_to_pause_or_close(self):
+        t = self.engine.create_task(**self.args)
+        t.status = "requires_attention"
+        t.last_error = "confirmation_unknown"
+        self.engine._save()
+        paused = self.engine.reconcile_task(t.task_id, resolution="pause", note="Verified on Solscan")
+        self.assertEqual(paused.status, "STOPPED")
+        self.assertEqual(paused.last_error, "")
+        t.status = "requires_attention"
+        closed = self.engine.reconcile_task(t.task_id, resolution="close", note="Already closed")
+        self.assertEqual(closed.status, "CLOSED")
+        self.assertIn("Already closed", closed.close_reason)
+
+    def test_rugcheck_clean_token_null_risks_passes_verified(self):
+        clean_report = {
+            "mint": "m",
+            "risks": None,
+            "tokenProgram": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "score": 10,
+        }
+        with patch.object(api, "http_json", return_value=clean_report):
+            res = api.rugcheck_summary("m")
+        self.assertTrue(res["verified"])
+        self.assertEqual(res["tax_pct"], 0.0)
+        self.assertFalse(res["is_token_2022"])
+
+    def test_small_clock_skew_does_not_fail_freshness(self):
+        from farmer.core.math1bin import microstructure
+        pool = dict(pool="p", token_mint="m", base_fee_pct=2, bin_step_bps=100,
+                    observed_sol_usd=100, vol_1h_usd=20000, observed_at=100)
+        dex = dict(pool_flow={"p": dict(buys=10, sells=10, volume=4000)},
+                   agg_vol_5m=5000, price_usd=1, observed_at=100)
+        chain = dict(ok=True, pool="p", tokenMint="m", binStep=100, activePrice=.01,
+                     baseFeePct=2, effectiveFeePct=2.2, protocolFeePct=5, observedAt=101.2, slot=22,
+                     bins=[dict(offset=-i, binId=-i, totalSolEq=d, solAmt=1) for i, d in enumerate([2, 3, 5, 10])])
+        r = microstructure(pool, dex, chain, {}, .5, now=100.0)
+        self.assertNotIn("Stale or missing timestamps", r["refusal_reasons"])
+        self.assertNotIn("Size uneconomic or cost inputs missing", r["refusal_reasons"])

@@ -486,6 +486,13 @@ def make_handler(runtime: AppRuntime):
                         res = runtime.engine.step_task(tid, new_active_bin_id=nxt_bin, new_price=nxt_price, now_ts=now_ts, cfg=cfg)
                         self._send_json({"ok": True, **res})
                         return
+                    if action == "reconcile":
+                        resolution = str(body.get("resolution") or "pause").strip().lower()
+                        note = str(body.get("note") or "")
+                        t = runtime.engine.reconcile_task(tid, resolution=resolution, note=note)
+                        runtime.push_feed("RECONCILED", f"Task {tid} reconciled ({resolution})")
+                        self._send_json({"ok": True, "task": t.to_dict()})
+                        return
                     if action == "close":
                         t = runtime.engine.close_task(
                             tid,

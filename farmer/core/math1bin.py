@@ -330,8 +330,8 @@ def microstructure(pool, dex, chain, cfg, capital, now):
         reasons.append("Missing pool flow")
 
     stamps = [number(t) for t in (chain.get("observedAt"), dex.get("observed_at"), pool.get("observed_at"))]
-    oldest = min(stamps) if all(stamps) and max(stamps) <= now else None
-    age = now - oldest if oldest else None
+    oldest = min(stamps) if all(stamps) and max(stamps) <= now + 5.0 else None
+    age = max(0.0, now - oldest) if oldest else None
     if age is None or age > settings.get("max_age_sec", 120):
         reasons.append("Stale or missing timestamps")
     mid = number(chain.get("activePrice"))
@@ -352,7 +352,7 @@ def microstructure(pool, dex, chain, cfg, capital, now):
     minimum = net = None
     share = capital / (target + capital) if target and capital > 0 else None
     if share and effective is not None and protocol is not None and protocol <= 100 and usd:
-        turnover = pool["vol_1h_usd"] * settings.get("target_volume_fraction", 0.01) / usd
+        turnover = pool["vol_1h_usd"] * settings.get("target_volume_fraction", 0.08) / usd
         edge = (effective * (1 - protocol / 100) / 100 - settings.get("adverse_markout_bps", 75) / 10000)
         exit_cost = settings.get("exit_fraction", 0.25) * farmer.get("jupiter_slippage_pct", 3) / 100
         # Solve turnover*edge*x/(target+x) - exit_cost*x - fixed >= 0.

@@ -851,3 +851,6 @@ button, button.tab, button.btn, button.chip, .seg button, .check-lbl, .input, .s
   .field-row input { width: 100%; }
   .plan-form { padding-bottom: 14px; }
 }
+.attn-item + .attn-item { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.attn-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.attn-actions .btn { min-height: 44px; }

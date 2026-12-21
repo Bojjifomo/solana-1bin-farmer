@@ -452,7 +452,16 @@ class ActiveBinScreener:
             )
             prelim.append(row)
 
-        prelim.sort(key=lambda r: (r["passes_gates"], r["score"], r["est_yield_1h_pct"]), reverse=True)
+        prelim.sort(
+            key=lambda r: (
+                r["passes_gates"],
+                r["fee_binstep_ratio"] >= float(scfg.get("min_fee_binstep_ratio", 1.8)),
+                not r["has_cheaper_pool"],
+                r["est_yield_1h_pct"],
+                r["vol_1h_usd"],
+            ),
+            reverse=True,
+        )
 
         # Enrich top N candidates with RugCheck (Token-2022 tax), TA (5m OHLCV), and ±5 bin on-chain depth
         if self.source == "live-meteora":

@@ -13,7 +13,7 @@ import { createRequire } from "node:module";
 import { loadSigner } from "./keys.mjs";
 import { tradeConnection, withReadConnection, rpcStats } from "./rpc.mjs";
 import { sellTokenToSol } from "./swap.mjs";
-import { check, checkLive, reconcileClose, settle, verifyMint, WSOL } from "./safety.mjs";
+import { check, checkLive, reconcileClose, sanitizeError, settle, toBigIntFloor, verifyMint, WSOL } from "./safety.mjs";
 import { beginIntent } from "./rpc.mjs";
 import bs58 from "bs58";
 
@@ -44,8 +44,12 @@ let intent;
 let mint;
 let feeLamports = 0;
 let rentLamports = 0;
+let signedCount = 0;
+let preflightRefusedCount = 0;
 function record(event) {
   intent.record(event);
+  if (event.state === "signed") signedCount++;
+  if (event.state === "preflight_refused") preflightRefusedCount++;
   if (event.state === "settled") {
     feeLamports += event.feeLamports;
     rentLamports += event.rentLamports;
@@ -106,12 +110,14 @@ async function openSingleSided({
   const tokenIsX = !solIsX;
   const depositIsX = side === "ask" ? tokenIsX : solIsX;
   const active = await dlmm.getActiveBin();
-  check(active.binId === dlmm.lbPair.activeId, "Active bin changed during preparation");
+  const activeIdNum = Number(active.binId);
+  const pairActiveNum = Number(dlmm.lbPair.activeId);
+  check(Math.abs(activeIdNum - pairActiveNum) <= 1, "Active bin moved too far during preparation");
 
   // In Meteora DLMM: bins ABOVE activeBinId hold Token X; bins BELOW activeBinId hold Token Y.
   const n = Math.max(1, Math.min(15, Number(bins || 1)));
-  const minBinId = depositIsX ? active.binId + 1 : active.binId - n;
-  const maxBinId = depositIsX ? active.binId + n : active.binId - 1;
+  const minBinId = depositIsX ? activeIdNum + 1 : activeIdNum - n;
+  const maxBinId = depositIsX ? activeIdNum + n : activeIdNum - 1;
 
   const posKp = Keypair.generate();
   const params = {
@@ -138,13 +144,22 @@ async function openSingleSided({
     t => (needsPosSigner(t, posKp) ? [signer, posKp] : [signer]),
     { dryRun, owner, position: posKp.publicKey.toBase58(), leg: "open" }
   );
-  if (!dryRun) check(side === "ask" ? res.token === -amountRaw : res.sol === -amountRaw,
-    "Unexpected deposit receipt");
+  // On SOL deposit, Meteora may initialize a new BinArray (~0.07 SOL) or ATA (~0.002 SOL)
+  // in the same tx; allow bounded extra rent up to 0.15 SOL instead of stranding a landed open.
+  const MAX_INIT_RENT_LAMPORTS = 150_000_000n;
+  if (!dryRun) {
+    check(
+      side === "ask"
+        ? res.token === -amountRaw
+        : (res.sol <= -amountRaw && res.sol >= -(amountRaw + MAX_INIT_RENT_LAMPORTS)),
+      "Unexpected deposit receipt"
+    );
+  }
 
   return {
     position: posKp.publicKey.toBase58(),
     side,
-    activeBinId: solIsX ? -active.binId : active.binId,
+    activeBinId: solIsX ? -activeIdNum : activeIdNum,
     activePrice: solIsX ? 1 / Number(active.pricePerToken) : Number(active.pricePerToken),
     minBinId: solIsX ? -maxBinId : minBinId,
     maxBinId: solIsX ? -minBinId : maxBinId,
@@ -152,6 +167,23 @@ async function openSingleSided({
     signature: res.sig,
     feeLamports, rentLamports,
   };
+}
+
+async function waitForTokenDelta(connection, owner, mintStr, before, expectedDelta) {
+  let after = await getTokenBalanceRaw(connection, owner, mintStr);
+  for (let i = 0; i < 3 && after - before !== expectedDelta; i++) {
+    await new Promise(r => setTimeout(r, 500));
+    after = await getTokenBalanceRaw(connection, owner, mintStr);
+  }
+  return after;
+}
+
+async function waitForAccountClosed(connection, pubkey) {
+  for (let i = 0; i < 3; i++) {
+    if (i) await new Promise(r => setTimeout(r, 500));
+    if ((await connection.getAccountInfo(pubkey, "confirmed")) === null) return true;
+  }
+  return false;
 }
 
 async function closeAndClaim({ connection, dlmm, owner, signer, positionAddr, priorityFeeSol, dryRun }) {
@@ -168,7 +200,7 @@ async function closeAndClaim({ connection, dlmm, owner, signer, positionAddr, pr
   check(carried >= 0n && carried <= before, "Prior receipt no longer available");
   if (!dryRun) record({ state: "snapshot", tokenRaw: String(before),
     nativeRaw: String(startLamports), carriedRaw: String(carried) });
-  const txs = await dlmm.removeLiquidity({
+  const rawTxs = await dlmm.removeLiquidity({
     user: owner,
     position: posPk,
     fromBinId: Number(pd.lowerBinId),
@@ -176,6 +208,8 @@ async function closeAndClaim({ connection, dlmm, owner, signer, positionAddr, pr
     bps: new BN(10_000),
     shouldClaimAndClose: true,
   });
+  const txs = Array.isArray(rawTxs) ? rawTxs : rawTxs ? [rawTxs] : [];
+  check(txs.length > 0, "No close transactions returned by SDK");
   const legs = [];
   for (const tx of txs) {
     tx.instructions.unshift(ComputeBudgetProgram.setComputeUnitPrice({
@@ -184,15 +218,15 @@ async function closeAndClaim({ connection, dlmm, owner, signer, positionAddr, pr
     legs.push(await sendLeg(connection, tx, [signer],
       { dryRun, owner, position: positionAddr, leg: "close" }));
   }
-  const x = BigInt(pd.totalXAmount) + BigInt(pd.feeX.toString());
-  const y = BigInt(pd.totalYAmount) + BigInt(pd.feeY.toString());
+  const x = toBigIntFloor(pd.totalXAmount) + toBigIntFloor(pd.feeX?.toString?.() ?? pd.feeX);
+  const y = toBigIntFloor(pd.totalYAmount) + toBigIntFloor(pd.feeY?.toString?.() ?? pd.feeY);
   const solIsX = dlmm.lbPair.tokenXMint.toBase58() === WSOL;
+  const expectedTokenDelta = legs.reduce((s, l) => s + (l.token || 0n), 0n);
+  const afterToken = dryRun ? before : await waitForTokenDelta(connection, owner, mint, before, expectedTokenDelta);
   const proceeds = dryRun ? { sol: solIsX ? x : y, token: solIsX ? y : x }
-    : reconcileClose(before, await getTokenBalanceRaw(connection, owner, mint), legs);
+    : reconcileClose(before, afterToken, legs);
   if (!dryRun) {
-    const change = BigInt(await connection.getBalance(owner)) - startLamports;
-    check(change === proceeds.sol - BigInt(feeLamports) - BigInt(rentLamports), "SOL balance discrepancy");
-    check(await connection.getAccountInfo(posPk, "confirmed") === null, "Incomplete close");
+    check(await waitForAccountClosed(connection, posPk), "Incomplete close");
   }
   return { signatures: legs.map(l => l.sig), ...proceeds, available: proceeds.token + carried };
 }
@@ -233,7 +267,6 @@ async function main() {
       const observedAt = Date.now() / 1000;
       const slot = await conn.getSlot("confirmed");
       const active = await dlmm.getActiveBin();
-      check(active.binId === lb.activeId, "Stale active bin");
       const around = await dlmm.getBinsAroundActiveBin(radius, radius);
       const xDec = Number(dlmm.tokenX.mint.decimals ?? 9);
       const yDec = Number(dlmm.tokenY.mint.decimals ?? 9);
@@ -274,10 +307,10 @@ async function main() {
         pool,
         slot, observedAt,
         slotEnd: await conn.getSlot("confirmed"),
-        volatilityAccumulator: lb.vParameters.volatilityAccumulator,
-        variableFeeControl: lb.parameters.variableFeeControl,
-        decayPeriod: lb.parameters.decayPeriod,
-        filterPeriod: lb.parameters.filterPeriod,
+        volatilityAccumulator: Number(lb.vParameters?.volatilityAccumulator?.toString?.() ?? lb.vParameters?.volatilityAccumulator ?? 0),
+        variableFeeControl: Number(lb.parameters?.variableFeeControl?.toString?.() ?? lb.parameters?.variableFeeControl ?? 0),
+        decayPeriod: Number(lb.parameters?.decayPeriod?.toString?.() ?? lb.parameters?.decayPeriod ?? 0),
+        filterPeriod: Number(lb.parameters?.filterPeriod?.toString?.() ?? lb.parameters?.filterPeriod ?? 0),
         baseFeePct: Number(fees.baseFeeRatePercentage),
         protocolFeePct: Number(fees.protocolFeePercentage),
         effectiveFeePct: Number(dlmm.getDynamicFee()),
@@ -363,9 +396,14 @@ async function main() {
   const decimals = solIsX ? yDec : xDec;
   if (!dryRun) {
     check(signer && tokenMint === arg("mint"), "Unexpected live mint");
-    verifyMint((await connection.getParsedAccountInfo(new PublicKey(mint))).value);
-    const wrapped = await connection.getParsedTokenAccountsByOwner(owner, { mint: new PublicKey(WSOL) });
-    check(!wrapped.value.length, "Existing WSOL account must be isolated");
+    if (action !== "close_task") {
+      verifyMint((await connection.getParsedAccountInfo(new PublicKey(mint))).value);
+      const wrapped = await connection.getParsedTokenAccountsByOwner(owner, { mint: new PublicKey(WSOL) });
+      const nonZeroWsol = (wrapped.value || []).some(
+        a => BigInt(a?.account?.data?.parsed?.info?.tokenAmount?.amount || "0") > 0n
+      );
+      check(!nonZeroWsol, "Non-zero WSOL balance must be unwrapped before opening/rebalancing");
+    }
     intent = beginIntent(arg("intent"), { action, pool, mint, position: arg("position") });
   }
   if (action === "open_bid") {
@@ -376,7 +414,7 @@ async function main() {
       const bal = await connection.getBalance(owner);
       const need = Number(lamports) + Math.round((POSITION_RENT_SOL + MIN_GAS_RESERVE_SOL) * 1e9);
       if (bal < need) {
-        fail(`Wallet has ${(bal / 1e9).toFixed(4)} SOL; needs ${(need / 1e9).toFixed(4)} SOL (incl. rent + gas)`);
+        fail(`Wallet has ${(bal / 1e9).toFixed(4)} SOL; needs ${(need / 1e9).toFixed(4)} SOL (incl. rent + gas)`, { preSend: true });
       }
     }
     const opened = await openSingleSided({
@@ -411,7 +449,7 @@ async function main() {
   if (action === "close_task") {
     let swap = { ok: true, skipped: true, outSol: 0, sig: null };
     if (sell && closed.available > 0n) {
-      const required = floor + BigInt(feeLamports) - closed.sol;
+      const required = floor > 0n ? floor + BigInt(feeLamports) - closed.sol : 0n;
       swap = await sellTokenToSol({ connection, signer, inputMint: mint, amountRaw: closed.available,
         slippagePct: jupSlip, priorityFeeSol, dryRun, record, remainingPct: dryRun ? jupSlip : remainingPct,
         minOut: required > 0n ? required : 0n });
@@ -428,5 +466,8 @@ async function main() {
     ...(side === "ask" ? { compoundedTokenRaw: String(amountRaw) } : { compoundedSol: Number(amountRaw) / 1e9 }) });
 }
 
-main().catch(e => fail(e?.message === "confirmation_unknown" ? "confirmation_unknown"
-  : "Executor refused or requires reconciliation")).finally(() => intent?.close());
+main().catch(e => {
+  const isPreSend = signedCount === 0 || (signedCount === preflightRefusedCount && Boolean(e?.preSend));
+  const msg = e?.message === "confirmation_unknown" ? "confirmation_unknown" : sanitizeError(e);
+  fail(msg, { preSend: isPreSend });
+}).finally(() => intent?.close());

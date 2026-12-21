@@ -62,6 +62,27 @@ export function checkLive(live, offline) {
   check(live && offline !== "1", "Explicit live mode required, offline execution blocked");
 }
 
+export function toBigIntFloor(value) {
+  if (typeof value === "bigint") return value;
+  const s = String(value ?? "0").trim();
+  if (!s) return 0n;
+  if (/^-?\d+$/.test(s)) return BigInt(s);
+  const m = s.match(/^(-?\d+)\.\d+$/);
+  if (m) return BigInt(m[1]);
+  const n = Number(s);
+  check(Number.isFinite(n), "Invalid numeric amount");
+  return BigInt(Math.floor(n));
+}
+
+export function sanitizeError(err) {
+  const raw = String(err?.message || err || "Executor failed");
+  return raw
+    .replace(/api-key=[^&\s]+/gi, "api-key=REDACTED")
+    .replace(/\b[1-9A-HJ-NP-Za-km-z]{64,}\b/g, "[REDACTED]")
+    .replace(/\b0x[0-9a-fA-F]{64}\b/g, "[REDACTED]")
+    .slice(0, 240);
+}
+
 export async function settle({ connection, tx, signature, expiry, owner, mint, position, record, leg }) {
   const raw = tx.serialize();
   const result = await submitOnce(connection, raw, {
@@ -69,8 +90,8 @@ export async function settle({ connection, tx, signature, expiry, owner, mint, p
   }, record);
   const amounts = receipt(result, owner, mint, position);
   const { default: bs58 } = await import("bs58");
-  const budget = result.transaction.message.instructions
-    .filter(ix => ix.programId.toString() === "ComputeBudget111111111111111111111111111111")
+  const budget = (result.transaction.message.instructions || [])
+    .filter(ix => ix.programId?.toString() === "ComputeBudget111111111111111111111111111111" && typeof ix.data === "string" && ix.data.length > 0)
     .map(ix => Buffer.from(bs58.decode(ix.data)));
   record({ state: "settled", sig: signature, leg, priorityLamports: priorityPaid(budget, amounts.fee),
     tokenRaw: String(amounts.token), solRaw: String(amounts.sol),

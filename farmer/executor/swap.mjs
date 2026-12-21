@@ -49,7 +49,8 @@ export async function sellTokenToSol({
     && tx.message.header.numRequiredSignatures === 1, "Unexpected swap signer");
   const fee = (await connection.getFeeForMessage(tx.message, "confirmed")).value;
   check(Number.isSafeInteger(fee) && fee >= 0, "Missing swap cost");
-  verifyQuote(quote, inputMint, amount, minOut + BigInt(fee), slippageBps);
+  const quoteFloor = minOut > 0n ? minOut + BigInt(fee) : 0n;
+  verifyQuote(quote, inputMint, amount, quoteFloor, slippageBps);
   // Verify the actual versioned message against the quote before signing it.
   const { PublicKey } = await import("@solana/web3.js");
   const accounts = (await connection.getParsedTokenAccountsByOwner(signer.publicKey,
@@ -66,7 +67,7 @@ export async function sellTokenToSol({
   tx.sign([signer]);
   const result = await settle({ connection, tx, signature: bs58.encode(tx.signatures[0]),
     expiry: build.lastValidBlockHeight, owner, mint: inputMint, record, leg: "swap" });
-  check(result.token === -amount && result.sol - result.fee >= minOut, "Unexpected swap receipt");
+  check(result.token === -amount && (minOut > 0n ? result.sol - result.fee >= minOut : result.sol > 0n), "Unexpected swap receipt");
   return { ok: true, outSol: Number(result.sol) / 1e9, sig: result.sig };
 }
 

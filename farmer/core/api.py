@@ -138,12 +138,21 @@ def rugcheck_summary(mint: str) -> dict:
                "risks": [], "verified": False}
     try:
         data = http_json(f"{RUGCHECK_BASE}/tokens/{urllib.parse.quote(mint, safe='')}/report",
-                         timeout=6.0, retries=1)
-        risks = data["risks"]
-        program = data["tokenProgram"]
-        if not mint or data.get("mint") != mint or not isinstance(risks, list):
+                         timeout=8.0, retries=2)
+        if not isinstance(data, dict) or not mint or data.get("mint") != mint:
             return unknown
-        names = [str(r["name"]) for r in risks]
+        raw_risks = data.get("risks")
+        # RugCheck returns `risks: null` on clean tokens with zero warnings.
+        if raw_risks is None:
+            risks = []
+        elif isinstance(raw_risks, list):
+            risks = raw_risks
+        else:
+            return unknown
+        program = data.get("tokenProgram")
+        if not program:
+            return unknown
+        names = [str(r["name"]) for r in risks if isinstance(r, dict) and "name" in r]
         legacy = program == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
         if not legacy or any("transfer fee" in n.lower() or "tax" in n.lower() for n in names):
             return {**unknown, "risks": names[:4],

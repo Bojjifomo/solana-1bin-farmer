@@ -102,6 +102,29 @@ class TestWebServer(unittest.TestCase):
         _, jn = self._req("/api/journal")
         self.assertEqual(jn["summary"]["total_tasks"], 1)
 
+    def test_reconcile_endpoint_releases_attention(self):
+        _, sc = self._req("/api/screener")
+        top = sc["pools"][0]
+        _, created = self._req(
+            "/api/tasks/create",
+            method="POST",
+            payload={"pool": top["pool"], "bins": 1, "start_sol": 0.5, "dry_run": True},
+        )
+        tid = created["task"]["task_id"]
+        task = self.runtime.engine.get_task(tid)
+        task.status = "requires_attention"
+        task.last_error = "confirmation_unknown"
+        self.runtime.engine._save()
+
+        code, res = self._req(
+            f"/api/tasks/{tid}/reconcile",
+            method="POST",
+            payload={"resolution": "pause", "note": "Verified on Solscan"},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(res["task"]["status"], "STOPPED")
+        self.assertEqual(res["task"]["last_error"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,7 @@
     "rent_reserve_sol": 0.0419,
     "rent_carry_apr_pct": 10,
     "base_network_sol": 0.000005,
-    "target_volume_fraction": 0.01,
+    "target_volume_fraction": 0.08,
     "adverse_markout_bps": 75,
     "exit_fraction": 0.25
   },
