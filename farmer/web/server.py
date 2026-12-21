@@ -40,8 +40,8 @@ class AppRuntime:
         self.feed: list[dict[str, Any]] = []
 
         self.push_feed("SYSTEM", f"Solana 1-Bin Farmer v{__version__} started")
-        # Initial scan so the first page load has immediate data
-        self.scan_now(inspect_onchain=False)
+        # Initial scan so the first page load has immediate data (read-only on-chain inspect when online)
+        self.scan_now(inspect_onchain=(os.environ.get("FARMER_OFFLINE") != "1"))
         if start_daemon:
             self._daemon_thread = threading.Thread(target=self._loop, daemon=True, name="farmer-daemon")
             self._daemon_thread.start()
@@ -170,7 +170,7 @@ class AppRuntime:
             try:
                 self.poll_active_tasks()
                 if time.time() - last_scan >= scan_sec:
-                    self.scan_now(inspect_onchain=False)
+                    self.scan_now(inspect_onchain=(os.environ.get("FARMER_OFFLINE") != "1"))
                     last_scan = time.time()
             except Exception:
                 pass

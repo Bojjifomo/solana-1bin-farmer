@@ -53,14 +53,14 @@ def parse_meteora_pool(raw: dict) -> dict[str, Any]:
 
     vol = raw.get("volume") or {}
     fees = raw.get("fees") or {}
-    vol_5m = _f(vol.get("5m") or vol.get("m5") or raw.get("trade_volume_5m"))
+    vol_5m = _f(vol.get("5m") or vol.get("m5") or raw.get("trade_volume_5m")) or (_f(vol.get("30m")) / 6.0)
     vol_1h = _f(vol.get("1h") or vol.get("h1") or raw.get("trade_volume_1h"))
-    vol_6h = _f(vol.get("6h") or vol.get("h6") or raw.get("trade_volume_6h"))
+    vol_6h = _f(vol.get("6h") or vol.get("h6") or raw.get("trade_volume_6h")) or (_f(vol.get("4h")) * 1.5)
     vol_24h = _f(vol.get("24h") or vol.get("h24") or raw.get("trade_volume_24h"))
 
-    fee_5m = _f(fees.get("5m") or fees.get("m5")) or (vol_5m * base_fee_pct / 100.0)
+    fee_5m = _f(fees.get("5m") or fees.get("m5")) or (_f(fees.get("30m")) / 6.0) or (vol_5m * base_fee_pct / 100.0)
     fee_1h = _f(fees.get("1h") or fees.get("h1")) or (vol_1h * base_fee_pct / 100.0)
-    fee_6h = _f(fees.get("6h") or fees.get("h6")) or (vol_6h * base_fee_pct / 100.0)
+    fee_6h = _f(fees.get("6h") or fees.get("h6")) or (_f(fees.get("4h")) * 1.5) or (vol_6h * base_fee_pct / 100.0)
     fee_24h = _f(fees.get("24h") or fees.get("h24") or raw.get("fees_24h")) or (vol_24h * base_fee_pct / 100.0)
 
     mcap_usd = _f(tok.get("market_cap") or raw.get("market_cap") or 0)
