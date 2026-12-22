@@ -1,7 +1,9 @@
 {
   "recorder": {
     "enabled": false,
-    "markout_seconds": [60, 300, 900]
+    "markout_seconds": [60, 300, 900],
+    "retention_days": 14,
+    "max_mb": 4096
   },
   "microstructure": {
     "max_age_sec": 120,
@@ -69,5 +71,16 @@
     "max_il_breakeven_min": 15.0,
     "require_ta_pass": true,
     "cooldown_minutes": 30
+  },
+  "arena": {
+    "enabled": false,
+    "start_sol": 0.5,
+    "max_pools": 4,
+    "poll_sec": 10,
+    "lag_min_sec": 6,
+    "lag_max_sec": 12,
+    "max_gap_sec": 120,
+    "reentry_cooldown_min": 60,
+    "daily_rpc_call_cap": 50000
   }
 }

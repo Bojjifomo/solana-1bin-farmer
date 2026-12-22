@@ -1,13 +1,16 @@
-"""Stdlib ThreadingHTTPServer + background screener/farmer daemon (port 8877)."""
+"""Stdlib ThreadingHTTPServer + background position, scan and arena threads (port 8877)."""
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import mimetypes
 import os
-import random
+import re
 import threading
 import time
 import urllib.parse
+from collections import deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,10 +21,118 @@ from ..core import api, node_bridge, notify
 from ..core.backtester import run_strategy_matrix, stress_tape, validate_tape
 from ..core.engine import FarmerEngine
 from ..core.journal import JournalStore
+from ..core.paper_arena import PaperArena
+from ..core.paper_sim import normalize_bins, observation_from_row, quote_price_sol
 from ..core.screener import ActiveBinScreener
-from ..core.settings import SettingsStore
+from ..core.settings import SettingsStore, atomic_write_text
+from ..core.strategy_lock import entry_blocks
 
 WEB_DIR = Path(__file__).resolve().parent
+MAX_BODY_BYTES = 1_000_000
+DEPTH_TTL_SEC = 10.0
+DEPTH_RADIUS = 8  # The executor clamps its radius here.
+POOL_ID = re.compile(r"[A-Za-z0-9]{1,64}")
+STATIC_TYPES = {".html", ".css", ".js", ".svg", ".png", ".ico"}
+
+# This machine and Tailscale (CGNAT range and its IPv6 prefix). Extend with FARMER_ALLOWED_CLIENTS.
+DEFAULT_CLIENTS = "127.0.0.0/8,::1/128,100.64.0.0/10,fd7a:115c:a1e0::/48"
+
+
+class BadRequest(ValueError):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+def allowed_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    extra = os.environ.get("FARMER_ALLOWED_CLIENTS", "")
+    networks = []
+    for item in f"{DEFAULT_CLIENTS},{extra}".split(","):
+        if item.strip():
+            try:
+                networks.append(ipaddress.ip_network(item.strip(), strict=False))
+            except ValueError as exc:
+                raise RuntimeError(f"FARMER_ALLOWED_CLIENTS has an invalid network: {item.strip()}") from exc
+    return networks
+
+
+def client_allowed(address: str, networks: list) -> bool:
+    try:
+        ip = ipaddress.ip_address(address.split("%")[0])
+    except ValueError:
+        return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return any(ip in network for network in networks if network.version == ip.version)
+
+
+def host_allowed(header: str | None) -> bool:
+    """DNS rebinding always needs a hostname the attacker controls, so names are allowlisted."""
+    try:
+        parts = urllib.parse.urlsplit(f"//{header or ''}")
+        host, _ = parts.hostname, parts.port
+    except ValueError:
+        return False
+    if not host or parts.username is not None or parts.path or parts.query or parts.fragment:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    names = {n.strip().lower() for n in os.environ.get("FARMER_ALLOWED_HOSTS", "").split(",") if n.strip()}
+    return host == "localhost" or host in names or host.endswith((".ts.net", ".local"))
+
+
+def same_origin(origin: str | None, host: str | None, fetch_site: str | None) -> bool:
+    """Browsers always send Origin on a POST. Command-line clients may omit it."""
+    if fetch_site and fetch_site not in ("same-origin", "none"):
+        return False
+    if origin is None:
+        return True
+    try:
+        parts = urllib.parse.urlsplit(origin)
+    except ValueError:
+        return False
+    return parts.scheme in ("http", "https") and parts.netloc.lower() == (host or "").lower()
+
+
+def json_safe(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    return value
+
+
+class DepthCache:
+    """Short TTL and one subprocess per pool, with at most two running at once."""
+
+    def __init__(self, ttl: float = DEPTH_TTL_SEC):
+        self.ttl = ttl
+        self._guard = threading.Lock()
+        self._entries: dict[str, tuple[float, Any]] = {}
+        self._pool_locks: dict[str, threading.Lock] = {}
+        self._slots = threading.BoundedSemaphore(2)
+
+    def get(self, key: str, load) -> tuple[Any, bool]:
+        with self._guard:
+            now = time.monotonic()
+            for old in [k for k, (at, _) in self._entries.items() if now - at > self.ttl]:
+                del self._entries[old]
+                self._pool_locks.pop(old, None)
+            lock = self._pool_locks.setdefault(key, threading.Lock())
+        with lock:
+            with self._guard:
+                hit = self._entries.get(key)
+            if hit and time.monotonic() - hit[0] <= self.ttl:
+                return hit[1], True
+            with self._slots:
+                value = load()
+            with self._guard:
+                self._entries[key] = (time.monotonic(), value)
+            return value, False
 
 
 class AppRuntime:
@@ -34,7 +145,13 @@ class AppRuntime:
         self.screener = ActiveBinScreener(self.data_dir)
         self._scan_lock = threading.Lock()
         self._stop_evt = threading.Event()
-        self._daemon_thread: threading.Thread | None = None
+        self._threads: list[threading.Thread] = []
+        self._state_lock = threading.Lock()
+        self.loop_errors: dict[str, dict[str, Any]] = {}
+        self.depth_cache = DepthCache()
+        self.share_history: dict[str, deque] = {}
+        self._wallet: tuple[float, dict[str, Any]] | None = None
+        self.arena = PaperArena(self.data_dir, self.journal)
         self._watch_path = self.data_dir / "watchlist.json"
         self.watchlist: set[str] = self._load_watchlist()
         self.feed: list[dict[str, Any]] = []
@@ -43,8 +160,12 @@ class AppRuntime:
         # Initial scan so the first page load has immediate data (read-only on-chain inspect when online)
         self.scan_now(inspect_onchain=(os.environ.get("FARMER_OFFLINE") != "1"))
         if start_daemon:
-            self._daemon_thread = threading.Thread(target=self._loop, daemon=True, name="farmer-daemon")
-            self._daemon_thread.start()
+            # Separate threads: a slow scan must never delay a stop loss.
+            for name, run in (("positions", self._position_loop), ("scan", self._scan_loop),
+                              ("arena", self._arena_loop)):
+                thread = threading.Thread(target=run, daemon=True, name=f"farmer-{name}")
+                self._threads.append(thread)
+                thread.start()
 
     def _load_watchlist(self) -> set[str]:
         if not self._watch_path.exists():
@@ -55,18 +176,16 @@ class AppRuntime:
             return set()
 
     def toggle_watch(self, pool: str) -> list[str]:
-        if pool in self.watchlist:
-            self.watchlist.remove(pool)
-            self.push_feed("WATCH", f"Removed {pool[:8]}.. from watchlist")
-        else:
-            self.watchlist.add(pool)
-            self.push_feed("WATCH", f"Added {pool[:8]}.. to watchlist")
-        self._watch_path.write_text(json.dumps(sorted(self.watchlist)), encoding="utf-8")
-        return sorted(self.watchlist)
+        with self._state_lock:
+            watched = self.watchlist ^ {pool}
+            atomic_write_text(self._watch_path, json.dumps(sorted(watched)))
+            self.watchlist = watched
+        self.push_feed("WATCH", f"{'Added' if pool in watched else 'Removed'} {pool[:8]}.. watchlist")
+        return sorted(watched)
 
     def push_feed(self, kind: str, msg: str) -> None:
-        self.feed.insert(0, {"ts": int(time.time()), "kind": kind, "msg": msg})
-        self.feed = self.feed[:40]
+        with self._state_lock:
+            self.feed = [{"ts": int(time.time()), "kind": kind, "msg": msg}, *self.feed][:40]
 
     def stop(self) -> None:
         self._stop_evt.set()
@@ -79,6 +198,7 @@ class AppRuntime:
         cfg = self.settings.load()
         result = self.screener.scan(cfg, inspect_onchain=inspect_onchain)
 
+        self._remember_depth(result["pools"], float((cfg.get("farmer") or {}).get("default_start_sol", 0.5)))
         for row in result["pools"]:
             try:
                 self.engine.observe_crowding(row, cfg)
@@ -100,6 +220,7 @@ class AppRuntime:
                 if ok:
                     try:
                         if acfg.get("dry_run") is False:
+                            self._refuse_unsafe_settings()
                             row = self.screener.live_candidate(row["pool"], float(acfg.get("start_sol") or .25), cfg)
                         self.engine.create_task(
                             pool=row["pool"],
@@ -110,22 +231,93 @@ class AppRuntime:
                             bins=int(acfg.get("bins") or 1),
                             start_sol=float(acfg.get("start_sol") or 0.25),
                             dry_run=acfg.get("dry_run") is not False,
-                            entry_price=float(row.get("token_price_usd") or 1.0),
-                            active_bin_id=int(row.get("active_bin_id") or 0),
+                            **paper_anchor(row),
                             limits=(cfg.get("farmer") or {}).get("default_limits"),
                             rebalance_delay_sec=int((cfg.get("farmer") or {}).get("rebalance_delay_sec", 8)),
                             min_oos_bins=int((cfg.get("farmer") or {}).get("min_oos_bins", 1)),
                             max_consecutive_down_flips=int((cfg.get("farmer") or {}).get("max_consecutive_down_flips", 6)),
+                            max_hold_hours=(cfg.get("farmer") or {}).get("max_hold_hours", 4.0),
                             cfg=cfg,
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self.push_feed("ATTENTION", f"Auto-spawn skipped {row['symbol']}: {str(exc)[:80]}")
         return result
+
+    def _refuse_unsafe_settings(self) -> None:
+        if self.settings.error:
+            raise ValueError(f"Live opens are blocked: {self.settings.error}. Reset settings first.")
+
+    def _remember_depth(self, rows: list[dict[str, Any]], size: float) -> None:
+        """Keep verified depth for paper exits and the crowding sparkline. Estimates are never stored."""
+        market, seen = {}, set()
+        for row in rows:
+            obs = observation_from_row(row)
+            if not obs:
+                continue
+            market[obs.pool] = obs
+            seen.add(obs.pool)
+            depth = obs.depth(obs.active_bin - 1)
+            history = self.share_history.setdefault(obs.pool, deque(maxlen=120))
+            if depth is not None and (not history or history[-1]["ts"] < obs.ts):
+                history.append({"ts": obs.ts, "depth_sol": round(depth, 4),
+                                "share_pct": round(100 * size / (size + depth), 3)})
+        for pool in [p for p, h in self.share_history.items() if p not in seen and h and time.time() - h[-1]["ts"] > 86400]:
+            del self.share_history[pool]
+        self.engine.set_market(market)
+
+    def wallet(self) -> dict[str, Any]:
+        """Wallet status costs a subprocess and an RPC call, so share it for 30 seconds."""
+        exec_ok, _ = node_bridge.executor_ready()
+        if not exec_ok:
+            return {"configured": False, "pubkey": None, "balanceSol": 0.0}
+        cached = self._wallet
+        if cached and time.monotonic() - cached[0] < 30:
+            return cached[1]
+        value = node_bridge.wallet_status()
+        self._wallet = (time.monotonic(), value)
+        return value
+
+    def pool_depth(self, pool: str) -> dict[str, Any]:
+        row = next((r for r in self.screener.last_rows if r["pool"] == pool), None)
+        offline = os.environ.get("FARMER_OFFLINE") == "1"
+
+        def load() -> dict[str, Any]:
+            from ..core import ta as ta_mod
+
+            exec_ok, _ = node_bridge.executor_ready()
+            chain = node_bridge.inspect_active_bin(pool, radius=DEPTH_RADIUS) if exec_ok else {}
+            return {"chain": chain if isinstance(chain, dict) and chain.get("ok") else {}, "ta": ta_mod.analyze_pool(pool)}
+
+        found, cached = ({"chain": {}, "ta": {}}, False) if offline else self.depth_cache.get(pool, load)
+        chain, row = found["chain"], row or {}
+        sol_is_x = bool(chain.get("solIsX") if chain else row.get("sol_is_x"))
+        bins = chain.get("bins") or row.get("bins_depth") or []
+        source = "onchain" if chain else "scan" if row.get("depth_verified") else "estimated"
+        normalized = normalize_bins(bins, sol_is_x) or {}
+        raw_active = chain.get("activeBinId") if chain else (row.get("active_bin_id") if source == "scan" else 0)
+        active = (-raw_active if sol_is_x else raw_active) if isinstance(raw_active, int) else 0
+        return {
+            "ok": True, "pool": pool, "onchain_verified": bool(chain), "cached": cached, "source": source,
+            "near_bin3_sol_eq": chain.get("nearBin3SolEq"), "near_bin5_sol_eq": chain.get("nearBin5SolEq"),
+            "bins": bins, "radius": DEPTH_RADIUS,
+            # Same bins, oriented so negative offsets are always the SOL side.
+            "view": [{"offset": i - active, "sol": b["sol"], "tok_sol_eq": b["total"] - b["sol"], "total": b["total"]}
+                     for i, b in sorted(normalized.items()) if abs(i - active) <= DEPTH_RADIUS],
+            "active_bin": active if source != "estimated" else None,
+            "observed_at": chain.get("observedAt") or (row.get("oldest_observation") if source == "scan" else None),
+            "effective_fee_pct": chain.get("effectiveFeePct") if chain else row.get("effective_fee_pct"),
+            "base_fee_pct": chain.get("baseFeePct") if chain else row.get("base_fee_pct"),
+            "bin_step_bps": row.get("bin_step_bps") or chain.get("binStep"),
+            "history": list(self.share_history.get(pool, ())),
+            "ta": found["ta"] or ({"ta_signal": row.get("ta_signal", "NEUTRAL"), "ta_pass": row.get("ta_pass", False),
+                                   "ta_summary": row.get("ta_summary", "")} if row else {}),
+        }
 
     def poll_active_tasks(self) -> None:
         cfg = self.settings.load()
         offline = os.environ.get("FARMER_OFFLINE") == "1"
-        for row in self.engine.list_tasks(include_closed=False):
+        # Real money first: a slow paper quote must not hold up a live stop loss.
+        for row in sorted(self.engine.list_tasks(include_closed=False), key=lambda r: r["dry_run"]):
             if row["status"] != "RUNNING":
                 continue
             tid = row["task_id"]
@@ -133,19 +325,11 @@ class AppRuntime:
                 # In live-network dry-run, try reading live Meteora price; in offline mode leave manual/sim step
                 if not offline:
                     try:
-                        p = api.get_pool(row["pool"])
-                        cur_price = float(p.get("current_price") or row["current_price"])
-                        if cur_price > 0 and row["current_price"] > 0:
-                            step = row["bin_step_bps"] / 10_000.0
-                            delta_bins = int(round((cur_price - row["current_price"]) / max(row["current_price"] * step, 1e-12)))
-                            self.engine.step_task(
-                                tid,
-                                new_active_bin_id=row["active_bin_id"] + delta_bins,
-                                new_price=cur_price,
-                                cfg=cfg,
-                            )
-                    except Exception:
-                        pass
+                        price = quote_price_sol(api.get_pool(row["pool"]).get("current_price"), row["sol_is_x"])
+                        if price is not None:
+                            self.engine.observe_price(tid, price, time.time(), cfg)
+                    except Exception as exc:
+                        self._loop_failed("positions", exc)
                 continue
 
             # Live position: read on-chain active bin + position state
@@ -161,33 +345,92 @@ class AppRuntime:
                     except (RuntimeError, ValueError):
                         self.push_feed("ATTENTION", f"Review execution for task {tid}")
 
-    def _loop(self) -> None:
-        last_scan = time.time()
+    def _loop_failed(self, name: str, exc: Exception) -> None:
+        self.loop_errors[name] = {"ts": int(time.time()), "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+
+    def _run_loop(self, name: str, work, section: str, key: str, default: float, minimum: float) -> None:
         while not self._stop_evt.is_set():
-            cfg = self.settings.load()
-            poll_sec = max(2, int((cfg.get("farmer") or {}).get("poll_interval_sec", 4)))
-            scan_sec = max(15, int((cfg.get("screener") or {}).get("scan_interval_sec", 45)))
+            wait = default
             try:
-                self.poll_active_tasks()
-                if time.time() - last_scan >= scan_sec:
-                    self.scan_now(inspect_onchain=(os.environ.get("FARMER_OFFLINE") != "1"))
-                    last_scan = time.time()
-            except Exception:
-                pass
-            self._stop_evt.wait(poll_sec)
+                wait = max(minimum, float((self.settings.load().get(section) or {}).get(key, default)))
+                work()
+            except Exception as exc:  # A background loop must survive any single failure.
+                self._loop_failed(name, exc)
+            self._stop_evt.wait(wait)
+
+    def _position_loop(self) -> None:
+        self._run_loop("positions", self.poll_active_tasks, "farmer", "poll_interval_sec", 4, 2)
+
+    def _scan_loop(self) -> None:
+        # Startup already scanned once.
+        self._stop_evt.wait(max(15, float((self.settings.load().get("screener") or {}).get("scan_interval_sec", 45))))
+        self._run_loop("scan", lambda: self.scan_now(inspect_onchain=(os.environ.get("FARMER_OFFLINE") != "1")),
+                       "screener", "scan_interval_sec", 45, 15)
+
+    def _arena_loop(self) -> None:
+        self._run_loop("arena", self.arena_tick, "arena", "poll_sec", 10, 5)
+
+    def arena_tick(self) -> None:
+        rows, scanned = self.screener.last_rows, self.screener.last_scan_at
+        self.arena.tick(rows, self.settings.load(), source=self.screener.source, scan_age=time.time() - scanned)
+
+    def set_arena(self, enabled: bool) -> dict[str, Any]:
+        if enabled and os.environ.get("FARMER_OFFLINE") == "1":
+            raise ValueError("The arena needs live market data and is unavailable offline")
+        if enabled and self.arena.error:
+            raise ValueError(self.arena.error)
+        cfg = self.settings.update({"arena": {"enabled": enabled}})
+        self.push_feed("ARENA", "Paper Arena started" if enabled else "Paper Arena stopped taking entries")
+        return self.arena.publish(cfg)
+
+    def strategy_view(self) -> dict[str, Any]:
+        lock = self.arena.lock_store.view()
+        current = lock["current"]
+        blocks = {r["pool"]: entry_blocks(current["params"], r) for r in self.screener.last_rows} if current else {}
+        return {**lock, "entry_blocks": blocks}
+
+
+def paper_anchor(row: dict[str, Any]) -> dict[str, Any]:
+    """Entry price in SOL per token. Without an on-chain quote the first poll sets the anchor."""
+    sol_is_x, active = bool(row.get("sol_is_x")), int(row.get("active_bin_id") or 0)
+    anchor = {"sol_is_x": sol_is_x, "active_bin_id": -active if sol_is_x else active}
+    if row.get("price_sol") and row.get("active_bin_id") is not None:
+        return {**anchor, "entry_price": float(row["price_sol"]), "price_unit": "sol"}
+    usd, sol_usd = float(row.get("token_price_usd") or 0), float(row.get("sol_price_usd") or 0)
+    return {**anchor, "entry_price": usd / sol_usd if usd > 0 and sol_usd > 0 else 1.0, "price_unit": ""}
 
 
 def make_handler(runtime: AppRuntime):
+    networks = allowed_networks()
+
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30  # Drop idle or trickling connections.
+
+        def _allowed(self) -> bool:
+            if not client_allowed(self.client_address[0], networks):
+                self._send_json({"ok": False, "error": "This network is not allowed. See FARMER_ALLOWED_CLIENTS."}, 403)
+                return False
+            if not host_allowed(self.headers.get("Host")):
+                self._send_json({"ok": False, "error": "Unrecognized Host. See FARMER_ALLOWED_HOSTS."}, 403)
+                return False
+            return True
+
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
         def _send_json(self, payload: Any, status: int = 200) -> None:
-            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            try:
+                text = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+            except ValueError:
+                text = json.dumps(json_safe(payload), ensure_ascii=False, allow_nan=False)
+            body = text.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if status in (400, 403, 413):
+                self.close_connection = True  # An unread body may remain.
             self.end_headers()
             self.wfile.write(body)
 
@@ -200,20 +443,33 @@ def make_handler(runtime: AppRuntime):
             self.wfile.write(body)
 
         def _read_json(self) -> dict[str, Any]:
-            length = int(self.headers.get("Content-Length") or "0")
-            if length <= 0:
+            """An absent body is `{}`. Anything present must be one complete JSON object."""
+            header = (self.headers.get("Content-Length") or "0").strip()
+            if self.headers.get("Transfer-Encoding") or not header.isdigit():
+                raise BadRequest("A valid Content-Length is required")
+            length = int(header)
+            if length > MAX_BODY_BYTES:
+                raise BadRequest("Request body is too large", 413)
+            if length == 0:
                 return {}
-            raw = self.rfile.read(min(length, 1_000_000))
+            raw = self.rfile.read(length)
+
+            def refuse(name: str) -> None:
+                raise ValueError(name)
+
             try:
-                data = json.loads(raw.decode("utf-8"))
-                return data if isinstance(data, dict) else {}
-            except json.JSONDecodeError:
-                return {}
+                data = json.loads(raw.decode("utf-8"), parse_constant=refuse)
+            except (ValueError, RecursionError) as exc:
+                raise BadRequest("Request body is not valid JSON") from exc
+            if len(raw) != length or not isinstance(data, dict):
+                raise BadRequest("Request body must be a JSON object")
+            return data
 
         def _serve_static(self, rel: str) -> None:
             rel = "index.html" if rel in ("", "/") else rel.lstrip("/")
             target = (WEB_DIR / rel).resolve()
-            if not target.is_relative_to(WEB_DIR.resolve()) or not target.is_file():
+            if (not target.is_relative_to(WEB_DIR.resolve()) or not target.is_file()
+                    or target.suffix not in STATIC_TYPES):
                 self._send_json({"ok": False, "error": "Not found"}, 404)
                 return
             mime, _ = mimetypes.guess_type(str(target))
@@ -226,18 +482,21 @@ def make_handler(runtime: AppRuntime):
                              "default-src 'self'; connect-src 'self'; img-src 'self'; "
                              "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
             self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(data)
 
         def do_GET(self) -> None:  # noqa: N802
+            if not self._allowed():
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
 
             if path == "/api/status":
                 exec_ok, exec_msg = node_bridge.executor_ready()
-                w = node_bridge.wallet_status() if exec_ok else {"configured": False, "pubkey": None, "balanceSol": 0.0}
-                tasks = runtime.engine.list_tasks(include_closed=False)
+                w = runtime.wallet()
+                tasks = runtime.engine.task_snapshot(include_closed=False)
                 self._send_json(
                     {
                         "ok": True,
@@ -255,8 +514,16 @@ def make_handler(runtime: AppRuntime):
                         "regime": runtime.screener.last_regime,
                         "scanned_at": runtime.screener.last_scan_at,
                         "source": runtime.screener.source,
+                        "settings_error": runtime.settings.error,
+                        "loop_errors": dict(runtime.loop_errors),
+                        "recorder_capped": runtime.screener.recorder.capped,
                     }
                 )
+                return
+
+            if path == "/api/arena":
+                self._send_json({"ok": True, **runtime.arena.snapshot(runtime.settings.load()),
+                                 "strategy": runtime.strategy_view()})
                 return
 
             if path == "/api/screener":
@@ -274,7 +541,7 @@ def make_handler(runtime: AppRuntime):
 
             if path == "/api/tasks":
                 include_closed = qs.get("all", ["0"])[0] == "1"
-                self._send_json({"ok": True, "tasks": runtime.engine.list_tasks(include_closed=include_closed)})
+                self._send_json({"ok": True, "tasks": runtime.engine.task_snapshot(include_closed=include_closed)})
                 return
 
             if path == "/api/journal":
@@ -292,7 +559,8 @@ def make_handler(runtime: AppRuntime):
                 return
 
             if path == "/api/settings":
-                self._send_json({"ok": True, "settings": runtime.settings.load()})
+                loaded = runtime.settings.load()
+                self._send_json({"ok": True, "settings": loaded, "error": runtime.settings.error})
                 return
 
             if path == "/api/watchlist":
@@ -304,51 +572,55 @@ def make_handler(runtime: AppRuntime):
                 return
 
             if path.startswith("/api/pool/") and path.endswith("/depth"):
-                pool_addr = path.split("/")[3]
-                row = next((r for r in runtime.screener.last_rows if r["pool"] == pool_addr), None)
-                offline = os.environ.get("FARMER_OFFLINE") == "1"
-                onchain = {}
-                ta_info = {}
-                if not offline:
-                    exec_ok, _ = node_bridge.executor_ready()
-                    if exec_ok:
-                        onchain = node_bridge.inspect_active_bin(pool_addr, radius=5)
-                    from ..core import ta as ta_mod
-                    ta_info = ta_mod.analyze_pool(pool_addr)
-                bins_out = onchain.get("bins") if onchain.get("ok") else (row.get("bins_depth") if row else [])
-                self._send_json(
-                    {
-                        "ok": True,
-                        "pool": pool_addr,
-                        "onchain_verified": bool(onchain.get("ok")),
-                        "near_bin3_sol_eq": onchain.get("nearBin3SolEq"),
-                        "near_bin5_sol_eq": onchain.get("nearBin5SolEq"),
-                        "bins": bins_out,
-                        "ta": ta_info or (
-                            {
-                                "ta_signal": row.get("ta_signal", "NEUTRAL"),
-                                "ta_pass": row.get("ta_pass", False),
-                                "ta_summary": row.get("ta_summary", ""),
-                            }
-                            if row
-                            else {}
-                        ),
-                    }
-                )
+                pool_addr = path[len("/api/pool/"):-len("/depth")]
+                if not POOL_ID.fullmatch(pool_addr):
+                    self._send_json({"ok": False, "error": "Invalid pool address"}, 400)
+                    return
+                self._send_json(runtime.pool_depth(pool_addr))
                 return
 
             self._serve_static(path)
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._allowed():
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
-            origin = self.headers.get("Origin")
-            if origin and urllib.parse.urlsplit(origin).netloc != self.headers.get("Host"):
+            if not same_origin(self.headers.get("Origin"), self.headers.get("Host"), self.headers.get("Sec-Fetch-Site")):
                 self._send_json({"ok": False, "error": "Cross-origin action refused"}, 403)
                 return
-            body = self._read_json()
 
             try:
+                body = self._read_json()
+                if path == "/api/arena/start" or path == "/api/arena/stop":
+                    self._send_json({"ok": True, **runtime.set_arena(path.endswith("start"))})
+                    return
+
+                if path == "/api/arena/preset":
+                    cfg = runtime.settings.load()
+                    if body.get("id") != "D":
+                        raise ValueError("Only preset D can be edited")
+                    patch = body.get("params")
+                    if patch is not None and not isinstance(patch, dict):
+                        raise ValueError("params must be an object, or null to restore the control")
+                    preset = runtime.arena.edit_control(patch, cfg, str(body.get("name") or ""))
+                    self._send_json({"ok": True, "preset": preset})
+                    return
+
+                if path == "/api/strategy/lock":
+                    entry = runtime.arena.lock_strategy(str(body.get("strategy_id") or ""), runtime.settings.load(),
+                                                        body.get("confirm"), body.get("override_reason"))
+                    runtime.push_feed("LOCK", f"Strategy {entry['strategy_id']} locked (v{entry['version']})")
+                    self._send_json({"ok": True, "lock": entry}, 201)
+                    return
+
+                if path == "/api/strategy/unlock":
+                    if body.get("confirm") is not True:
+                        raise ValueError("Explicit confirmation is required")
+                    runtime.arena.lock_store.unlock()
+                    self._send_json({"ok": True})
+                    return
+
                 if path == "/api/screener/scan":
                     res = runtime.scan_now(inspect_onchain=bool(body.get("inspect_onchain", False)))
                     runtime.push_feed("SCAN", f"Scanned {len(res.get('pools', []))} pools ({res.get('source')})")
@@ -396,6 +668,7 @@ def make_handler(runtime: AppRuntime):
                     matched = next((r for r in runtime.screener.last_rows if r["pool"] == pool), {})
                     dry_run = body.get("dry_run") is not False
                     if not dry_run:
+                        runtime._refuse_unsafe_settings()
                         matched = runtime.screener.live_candidate(pool, float(body.get("start_sol") or
                                                                fcfg.get("default_start_sol", .5)), cfg)
                         if matched.get("hard_bans"):
@@ -403,6 +676,16 @@ def make_handler(runtime: AppRuntime):
                         if body.get("token_mint", matched["token_mint"]) != matched["token_mint"]:
                             raise ValueError("Live mint mismatch")
                         body.update({k: matched[k] for k in ("symbol", "token_mint", "bin_step_bps", "base_fee_pct")})
+                    anchor = paper_anchor(matched) if matched else {
+                        "entry_price": float(body.get("entry_price") or 1.0),
+                        "active_bin_id": int(body.get("active_bin_id") or 0)}
+                    strategy_id = str(body.get("strategy_id") or "")
+                    if strategy_id:
+                        lock = runtime.arena.lock_store.view()["current"]
+                        if not lock or lock["strategy_id"] != strategy_id:
+                            raise ValueError("The locked strategy changed. Reload before starting.")
+                    drop = body.get("crowding_drop_pct")
+                    hold = body.get("max_hold_hours", fcfg.get("max_hold_hours", 4.0))
                     task = runtime.engine.create_task(
                         pool=pool,
                         symbol=str(body.get("symbol") or matched.get("symbol") or "TOKEN"),
@@ -412,8 +695,10 @@ def make_handler(runtime: AppRuntime):
                         bins=int(body.get("bins") or fcfg.get("default_bins", 1)),
                         start_sol=float(body.get("start_sol") or fcfg.get("default_start_sol", 0.5)),
                         dry_run=dry_run,
-                        entry_price=float(body.get("entry_price") or matched.get("token_price_usd") or 1.0),
-                        active_bin_id=int(body.get("active_bin_id") or matched.get("active_bin_id") or 0),
+                        **anchor,
+                        max_hold_hours=None if hold is None else float(hold),
+                        crowding_drop_pct=None if drop is None else float(drop),
+                        strategy_id=strategy_id,
                         limits=body.get("limits") or fcfg.get("default_limits"),
                         rebalance_delay_sec=int(body.get("rebalance_delay_sec", fcfg.get("rebalance_delay_sec", 8))),
                         min_oos_bins=int(body.get("min_oos_bins", fcfg.get("min_oos_bins", 1))),
@@ -481,6 +766,7 @@ def make_handler(runtime: AppRuntime):
                             else:
                                 nxt_bin = task.upper_bin_id
                                 nxt_price = task.current_price * (1.0 + step_frac * task.bins)
+                        task.simulated = True
                         # First tick sets oor_since, second tick confirms after delay
                         runtime.engine.step_task(tid, new_active_bin_id=nxt_bin, new_price=nxt_price, now_ts=time.time(), cfg=cfg)
                         res = runtime.engine.step_task(tid, new_active_bin_id=nxt_bin, new_price=nxt_price, now_ts=now_ts, cfg=cfg)
@@ -504,7 +790,9 @@ def make_handler(runtime: AppRuntime):
                         return
 
                 self._send_json({"ok": False, "error": "Endpoint not found"}, 404)
-            except (ValueError, KeyError) as exc:
+            except BadRequest as exc:
+                self._send_json({"ok": False, "error": str(exc)}, exc.status)
+            except (ValueError, KeyError, TypeError, OverflowError) as exc:
                 self._send_json({"ok": False, "error": str(exc)}, 400)
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc)}, 500)
