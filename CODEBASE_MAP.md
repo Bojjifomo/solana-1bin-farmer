@@ -1,0 +1,64 @@
+# Codebase map
+
+Python 3.12 stdlib server, vanilla JS UI, optional Node executor for Solana. No build step.
+
+## Data flow
+
+```
+Meteora / DexScreener / RugCheck -> core/api.py -> core/screener.py -> AppRuntime (web/server.py)
+Node executor (read-only inspect) -> core/node_bridge.py ----^              |
+                                                                            v
+  positions thread -> core/engine.py  (tasks, live or dry-run)  -> journal.jsonl / paper_journal.jsonl
+  scan thread      -> screener, recorder, auto-spawn
+  arena thread     -> core/paper_arena.py -> core/paper_sim.py  -> paper_journal.jsonl (kind=arena)
+                                          -> core/strategy_lock.py -> locked_strategy.json
+```
+
+## Backend (`farmer/core`)
+
+| File | Owns |
+|---|---|
+| `engine.py` | `FarmerTask` lifecycle, live execution lock-out, TP/SL/TSL, lock-free `task_snapshot()`, `observe_price()` for paper tasks |
+| `paper_sim.py` | Pure fill model: `Observation`, `CostModel`, `PaperCycle`, `exit_quote`. No I/O |
+| `paper_arena.py` | Presets A to D, shared pools, both ledgers, RPC pacing (`LiveFeed`), persistence, scorecard snapshot |
+| `strategy_lock.py` | `graduate()` verdict from journal rows, bootstrap, `StrategyLock` file, `entry_blocks()` |
+| `screener.py`, `math1bin.py`, `ta.py` | Asymmetrical filter, fail-closed bans and tax checks, sizing math |
+| `backtester.py` | Synthetic lab and `replay_tape`, the independent accounting check |
+| `settings.py` | `config.json` plus `data/settings.json`, fail-closed load, limit validation, atomic writes |
+| `journal.py`, `recorder.py` | Live and paper journals, bounded market tape |
+| `node_bridge.py`, `farmer/executor/*.mjs` | Subprocess boundary, signing and transactions |
+
+## Web (`farmer/web`)
+
+| File | Owns |
+|---|---|
+| `server.py` | HTTP routes, Host / Origin / client checks, strict JSON, background threads, depth cache |
+| `app.js` | State, refresh loop, Radar, launch form, Farmer, Backtest, Journal, settings |
+| `arena.js` | Scorecard, equity and cost charts, checklist, lock dialog, preset D form |
+| `depth.js` | Per-bin histogram and shared `esc()` |
+| `tokens.css`, `style.css` | Obsidian Pro tokens and components |
+
+CSP is `default-src 'self'`. Inline scripts and `style=""` attributes are blocked, so use classes or SVG attributes.
+
+## Endpoints added for the arena
+
+- `GET /api/arena`: scorecard snapshot, open and recent cycles, current lock
+- `POST /api/arena/start`, `/api/arena/stop`: take entries, or drain
+- `POST /api/arena/preset`: `{id: "D", name, params}`, or `params: null` to follow settings
+- `POST /api/strategy/lock`: `{strategy_id, confirm: true, override_reason}`
+- `POST /api/strategy/unlock`: `{confirm: true}`
+
+## Runtime files (`data/`, never committed)
+
+`farmer_tasks.json`, `intents/`, `journal.jsonl`, `paper_journal.jsonl`, `paper_arena.json`, `paper_fills/`,
+`locked_strategy.json`, `settings.json`, `watchlist.json`, `tape/`
+
+## Conventions that are easy to break
+
+- Bin ids in the engine and simulator are normalized: higher means a higher token price in SOL. For pools with SOL as
+  token X that is the negated on-chain id, and Meteora's price has to be inverted.
+- `step_task()` called directly treats a touch as a fill. Market-driven paper steps go through `observe_price()`, which
+  requires a full crossing and a landing delay.
+- `requires_attention` is written before every live transaction. `/api/tasks` shows the previous status with
+  `in_flight: true` until that transaction returns.
+- Flags listed in `EXCLUDING_FLAGS` remove a cycle from the evidence. They never remove it from the journal.

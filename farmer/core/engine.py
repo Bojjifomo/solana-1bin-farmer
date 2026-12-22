@@ -18,6 +18,7 @@ import json
 import os
 from functools import wraps
 import math
+import queue
 import threading
 import time
 import uuid
@@ -27,6 +28,8 @@ from typing import Any
 
 from . import api, journal, node_bridge, notify
 from .math1bin import compute_range_pct, evaluate_limits
+from .paper_sim import CostModel, Observation, bin_from_anchor, crossing_fill, exit_quote, fee_asset
+from .settings import clean_limits
 
 
 @dataclass
@@ -95,6 +98,14 @@ class FarmerTask:
     active_tvl_sol: float | None = None
     crowding_exit: bool = False
     crowding_slot: int = -1
+    crowding_drop_pct: float | None = None  # Per-task exit from a locked strategy. None uses the global setting.
+    strategy_id: str = ""
+
+    # Paper-only realism fields
+    sol_is_x: bool = False
+    price_unit: str = ""      # "sol" once entry_price is anchored to an observed SOL quote
+    simulated: bool = False   # Set by manual "Sim" steps. Never comparable with observed fills.
+    exit_cost_sol: float = 0.0
 
     # Metadata & recent events
     created_at: int = field(default_factory=lambda: int(time.time()))
@@ -138,7 +149,12 @@ class FarmerEngine:
         self._lock = threading.RLock()
         self.tasks: dict[str, FarmerTask] = {}
         self._spawn_history: list[dict[str, Any]] = []
+        self._snapshot: list[dict[str, Any]] = []
+        self._market: dict[str, Observation] = {}
+        self._outbox: queue.Queue[str] = queue.Queue(maxsize=200)
+        self._sender: threading.Thread | None = None
         self._load()
+        self._publish()
 
     def _load(self) -> None:
         if not self.state_path.exists():
@@ -154,6 +170,48 @@ class FarmerEngine:
         except Exception as exc:
             raise RuntimeError("Task state unreadable, reconcile before startup") from exc
 
+    def _publish(self, in_flight: FarmerTask | None = None, previous: str = "") -> None:
+        """Replace the lock-free view. Readers only ever see a complete list."""
+        rows = [t.to_dict() for t in sorted(self.tasks.values(), key=lambda x: x.created_at, reverse=True)]
+        for row in rows:
+            row["in_flight"] = bool(in_flight and row["task_id"] == in_flight.task_id)
+            if row["in_flight"]:
+                # The write-ahead lock is not a fault while its own transaction is still running.
+                row.update(status=previous, last_error="")
+        self._snapshot = rows
+
+    def task_snapshot(self, include_closed: bool = False) -> list[dict[str, Any]]:
+        """Never waits. Refreshes when the engine is idle, else serves the last published state."""
+        if self._lock.acquire(blocking=False):
+            try:
+                self._publish()
+            finally:
+                self._lock.release()
+        return [row for row in self._snapshot if include_closed or row["status"] != "CLOSED"]
+
+    def set_market(self, observations: dict[str, Observation]) -> None:
+        self._market = observations
+
+    def _fresh_market(self, pool: str, max_age: float = 120.0) -> Observation | None:
+        obs = self._market.get(pool)
+        return obs if obs and time.time() - obs.ts <= max_age else None
+
+    def _notify(self, text: str) -> None:
+        """Queue Telegram messages so a slow network never holds the engine lock."""
+        if not notify.is_configured() or os.environ.get("FARMER_OFFLINE") == "1":
+            return
+        try:
+            self._outbox.put_nowait(text)
+        except queue.Full:
+            return
+        if self._sender is None:
+            self._sender = threading.Thread(target=self._send_loop, daemon=True, name="farmer-notify")
+            self._sender.start()
+
+    def _send_loop(self) -> None:
+        while True:
+            notify.send_telegram(self._outbox.get())
+
     def _save(self) -> None:
         payload = {
             "tasks": [t.to_dict() for t in self.tasks.values()],
@@ -165,6 +223,7 @@ class FarmerEngine:
             stream.flush()
             os.fsync(stream.fileno())
         tmp.replace(self.state_path)
+        self._publish()
 
     def list_tasks(self, include_closed: bool = False) -> list[dict[str, Any]]:
         with self._lock:
@@ -223,6 +282,7 @@ class FarmerEngine:
         task.reconciliation = []
         self.tasks[task.task_id] = task
         self._save()  # Write ahead of the subprocess, including a brand new open.
+        self._publish(in_flight=task, previous=previous)
         try:
             if args[1] in ("rebalance_to_ask", "close_task"):
                 if task.pending_tok and not int(task.pending_token_raw):
@@ -313,6 +373,11 @@ class FarmerEngine:
         rebalance_delay_sec: int = 8,
         min_oos_bins: int = 1,
         max_consecutive_down_flips: int = 6,
+        max_hold_hours: float | None = 4.0,
+        crowding_drop_pct: float | None = None,
+        strategy_id: str = "",
+        sol_is_x: bool = False,
+        price_unit: str = "",
         cfg: dict[str, Any] | None = None,
     ) -> FarmerTask:
         if any(t.status != "CLOSED" and (t.pool == pool or (token_mint and t.token_mint == token_mint))
@@ -321,7 +386,11 @@ class FarmerEngine:
         if not math.isfinite(start_sol) or start_sol < 0.01:
             raise ValueError("Start liquidity must be >= 0.01 SOL")
         n_bins = max(1, min(15, int(bins)))
-        lim = limits or {}
+        lim = clean_limits(limits)
+        for name, value in (("max_hold_hours", max_hold_hours), ("crowding_drop_pct", crowding_drop_pct),
+                            ("entry_price", entry_price), ("base_fee_pct", base_fee_pct)):
+            if value is not None and (not math.isfinite(value) or value < 0):
+                raise ValueError(f"{name} must be a finite number")
         tid = uuid.uuid4().hex[:8]
         price = entry_price if entry_price > 0 else 1.0
 
@@ -352,6 +421,11 @@ class FarmerEngine:
             stop_loss_pct=lim.get("stop_loss_pct"),
             trailing_stop_trigger_pct=lim.get("trailing_stop_trigger_pct"),
             trailing_stop_drop_pct=lim.get("trailing_stop_drop_pct"),
+            max_hold_hours=max_hold_hours,
+            crowding_drop_pct=crowding_drop_pct or None,
+            strategy_id=str(strategy_id)[:32],
+            sol_is_x=bool(sol_is_x),
+            price_unit=price_unit,
         )
 
         if not task.dry_run:
@@ -394,7 +468,7 @@ class FarmerEngine:
             self._spawn_history.append({"ts": int(time.time()), "pool": pool, "task_id": tid})
             self._save()
 
-        notify.send_telegram(
+        self._notify(
             f"<b>Farmer Started</b> {'[DRY-RUN]' if task.dry_run else '[LIVE]'}\n"
             f"{task.symbol}/SOL · {task.bins} bin(s) · {task.initial_sol:.3f} SOL"
         )
@@ -456,10 +530,11 @@ class FarmerEngine:
             task = self.tasks.get(task_id)
             if not task or task.status in ("CLOSED", "requires_attention"):
                 raise KeyError("Active task not found")
-            for k in ("take_profit_pct", "stop_loss_pct", "trailing_stop_trigger_pct", "trailing_stop_drop_pct"):
-                if k in limits:
-                    v = limits[k]
-                    setattr(task, k, None if v in (None, "") else float(v))
+            cleaned = clean_limits(limits)  # Validate everything before changing anything.
+            if not task.dry_run and "stop_loss_pct" in cleaned and cleaned["stop_loss_pct"] is None:
+                raise ValueError("A live task must keep a stop loss")
+            for k, v in cleaned.items():
+                setattr(task, k, v)
             task.updated_at = int(time.time())
             task.add_event("LIMITS", "Updated TP/SL/TSL limits")
             self._save()
@@ -530,12 +605,13 @@ class FarmerEngine:
                     task.crowding_exit = False
                 task.current_bin_share_pct = share
                 decline = 100 * (1 - share / task.initial_bin_share_pct)
-                if decline >= settings.get("crowding_drop_pct", 50) and not task.crowding_exit:
+                drop = task.crowding_drop_pct or settings.get("crowding_drop_pct", 50)
+                if decline >= drop and not task.crowding_exit:
                     task.crowding_exit = True
                     task.add_event("crowding_exit", f"Target bin share down {decline:.1f}%")
                 row["crowding_exit"] = task.crowding_exit
                 self._save()
-                if task.crowding_exit and settings.get("crowding_exit_enabled") is True:
+                if task.crowding_exit and (task.crowding_drop_pct or settings.get("crowding_exit_enabled") is True):
                     self.close_task(task.task_id, reason="crowding_exit", cfg=cfg)
                 return
 
@@ -549,9 +625,13 @@ class FarmerEngine:
         cfg: dict[str, Any] | None = None,
         fill: dict[str, float] | None = None,
         position: dict[str, Any] | None = None,
+        observed: bool = False,
     ) -> dict[str, Any]:
         """Advance one task by one price/bin observation. Handles zero-swap ping-pong,
-        dual-side fee stacking, anti-whipsaw confirmation, and TP/SL/TSL auto-close."""
+        dual-side fee stacking, anti-whipsaw confirmation, and TP/SL/TSL auto-close.
+
+        `observed` marks a paper step driven by market prices. The bin then has to be fully crossed
+        before it converts, and each rebalance waits for a transaction landing delay."""
         now = time.time() if now_ts is None else float(now_ts)
         with self._lock:
             task = self.tasks.get(task_id)
@@ -566,7 +646,7 @@ class FarmerEngine:
 
             # In Dry-Run mode, simulate fee accrual & conversion when price traverses the bin range
             if task.dry_run:
-                self._simulate_bin_fill(task, prev_bin, int(new_active_bin_id), fill)
+                self._simulate_bin_fill(task, prev_bin, int(new_active_bin_id), fill, strict=observed)
             elif position and position.get("position") == task.position_pubkey:
                 task.principal_sol = position["solAmt"] + position["feeSol"]
                 task.principal_tok = position["tokAmt"] + position["feeTok"]
@@ -602,6 +682,9 @@ class FarmerEngine:
 
             # 2) Check OOR condition for zero-swap ping-pong rebalance
             oor_dir = self._detect_oor(task)
+            if observed and task.dry_run and ((oor_dir == "TO_ASK" and task.principal_tok <= 0)
+                                              or (oor_dir == "TO_BID" and task.principal_sol <= 0)):
+                oor_dir = None  # Touched but not crossed: nothing has converted yet.
             if oor_dir is None:
                 task.oor_since_ts = None
                 self._save()
@@ -609,11 +692,14 @@ class FarmerEngine:
 
             if task.oor_since_ts is None:
                 task.oor_since_ts = now
-                if task.rebalance_delay_sec > 0:
+                if task.rebalance_delay_sec > 0 or (observed and task.dry_run):
                     self._save()
                     return {"action": "oor_waiting", "task": task.to_dict()}
 
-            if (now - task.oor_since_ts) < task.rebalance_delay_sec:
+            wait = task.rebalance_delay_sec
+            if observed and task.dry_run:
+                wait += CostModel.from_config(cfg or {}).lag(f"{task.task_id}:{task.rebalance_count}")
+            if (now - task.oor_since_ts) < wait:
                 self._save()
                 return {"action": "oor_waiting", "task": task.to_dict()}
 
@@ -649,11 +735,34 @@ class FarmerEngine:
                 return "RECENTER_ASK"
         return None
 
-    def _simulate_bin_fill(self, task, prev_bin, new_bin, fill=None):
+    def observe_price(self, task_id: str, price: float, now_ts: float, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Advance a paper task from a SOL-per-token quote."""
+        with self._lock:
+            task = self.tasks.get(task_id)
+            if not task or not task.dry_run or task.status != "RUNNING" or not math.isfinite(price) or price <= 0:
+                return {"action": "none"}
+            if task.price_unit != "sol":
+                # Tasks opened from a USD display price: anchor here, keeping any token's current value.
+                scale = task.current_price / price
+                task.principal_tok *= scale
+                task.pending_tok *= scale
+                task.entry_bin_id, task.entry_price, task.current_price = task.active_bin_id, price, price
+                task.price_unit = "sol"
+                task.add_event("ANCHOR", "Price anchored to the pool's SOL quote")
+                self._recompute_pnl(task)
+                self._save()
+                return {"action": "anchored", "task": task.to_dict()}
+            new_bin = bin_from_anchor(price, task.entry_price, task.entry_bin_id, task.bin_step_bps)
+            fill = crossing_fill(self._fresh_market(task.pool), task.principal_sol + task.principal_tok * price)
+            return self.step_task(task_id, new_active_bin_id=new_bin, new_price=price, now_ts=now_ts, cfg=cfg,
+                                  fill=fill, observed=True)
+
+    def _simulate_bin_fill(self, task, prev_bin, new_bin, fill=None, strict=False):
         """Model conversion at the resting price. Only measured flow earns fees."""
         bid = task.side == "BID_SOL"
-        if not (new_bin <= task.lower_bin_id and task.principal_sol > 0 if bid
-                else new_bin >= task.upper_bin_id and task.principal_tok > 0):
+        edge = int(strict)
+        if not (new_bin <= task.lower_bin_id - edge and task.principal_sol > 0 if bid
+                else new_bin >= task.upper_bin_id + edge and task.principal_tok > 0):
             return
         resting = (task.lower_bin_id + task.upper_bin_id) / 2
         price = task.entry_price * (1 + task.bin_step_bps / 10000) ** (resting - task.entry_bin_id)
@@ -662,12 +771,16 @@ class FarmerEngine:
             volume, share, loss = (float(fill[k]) for k in ("volume_sol", "share", "markout_bps"))
             if all(math.isfinite(v) for v in (volume, share, loss)) and volume >= 0 and 0 < share <= 1 and loss >= 0:
                 owned = min(value, volume * share)
-                fee = owned * task.base_fee_pct / 100
+                fee = owned * float(fill.get("fee_pct", task.base_fee_pct)) / 100
                 task.fees_earned_sol += fee
                 # Only residual execution markout beyond the inventory price move.
                 penalty = owned * loss / 10000
                 task.paper_markout_sol += penalty
-                task.pending_sol += fee - penalty
+                if strict and fee_asset("buy" if bid else "sell", None, task.sol_is_x) == "tok":
+                    task.pending_tok += fee / price
+                    task.pending_sol -= penalty
+                else:
+                    task.pending_sol += fee - penalty
         if bid:
             task.principal_tok += value / price
             task.principal_sol = 0
@@ -775,6 +888,18 @@ class FarmerEngine:
         )
         return "rebalanced_to_bid"
 
+    def _charge_paper_exit(self, task: FarmerTask, tokens: float, cfg: dict[str, Any]) -> None:
+        """Sell a paper task's tokens at a realistic price instead of at mid."""
+        obs = self._fresh_market(task.pool)
+        if obs is None or task.price_unit != "sol":
+            obs = Observation(time.time(), task.pool, task.token_mint, 0, task.current_price, task.bin_step_bps,
+                              base_fee_pct=task.base_fee_pct)
+        quote = exit_quote(tokens, obs, CostModel.from_config(cfg).jupiter_slippage_pct)
+        task.exit_cost_sol = round(quote["cost"], 9)
+        task.current_price = obs.price
+        task.principal_sol += max(0.0, tokens * obs.price - quote["cost"])
+        task.principal_tok = task.pending_tok = 0.0
+
     def close_task(
         self,
         task_id: str,
@@ -836,6 +961,9 @@ class FarmerEngine:
                 task.principal_tok = (0 if do_sell else int(res["receivedTokenRaw"]) / 10**res["tokenDecimals"])
             else:
                 task.tx_costs_sol = round(task.tx_costs_sol + 0.00002, 6)
+                held = task.principal_tok + task.pending_tok
+                if do_sell and held > 0:
+                    self._charge_paper_exit(task, held, cfg or {})
 
             self._recompute_pnl(task)
             now = int(time.time())
@@ -855,6 +983,9 @@ class FarmerEngine:
                     "paper_markout_sol": task.paper_markout_sol,
                     "crowding_exit": task.crowding_exit,
                     "operation_id": task.operation_id,
+                    "exit_cost_sol": task.exit_cost_sol,
+                    "simulated": task.simulated,
+                    "strategy_id": task.strategy_id,
                     "symbol": task.symbol,
                     "pool": task.pool,
                     "bins": task.bins,
@@ -871,7 +1002,7 @@ class FarmerEngine:
                     "close_reason": reason,
                 }
             )
-            notify.send_telegram(
+            self._notify(
                 f"<b>Farmer Closed</b> {'[DRY-RUN]' if task.dry_run else '[LIVE]'}\n"
                 f"{task.symbol}/SOL · {reason}\n"
                 f"PnL: <b>{task.pnl_sol:+.4f} SOL ({task.pnl_pct:+.2f}%)</b> | Fees: {task.fees_earned_sol:.4f} SOL"

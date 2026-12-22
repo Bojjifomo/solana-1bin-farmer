@@ -1,3 +1,6 @@
+import { esc, renderDepth } from "./depth.js?v=1";
+import { initArena, renderArena } from "./arena.js?v=1";
+
 const state = {
   view: "radar",
   microColumns: false,
@@ -14,20 +17,18 @@ const state = {
   backtest: null,
   loading: true,
   error: null,
-  draftBins: 1,
-  draftSol: 0.5,
+  draftBins: null,
+  draftSol: null,
+  arena: null,
+  useLock: true,
+  settingsError: null,
+  depth: {},
+  depthPick: -1,
+  formDirty: false,
 };
 
 const $ = sel => document.querySelector(sel);
 const $$ = sel => Array.from(document.querySelectorAll(sel));
-
-function esc(s) {
-  return String(s ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
 
 function fmtUsd(v) {
   const n = Number(v || 0);
@@ -76,6 +77,7 @@ function switchView(view) {
   for (const b of $$(".bottomnav button")) b.classList.toggle("on", b.dataset.view === view);
   for (const sec of $$(".left > section")) sec.hidden = sec.id !== `view-${view}`;
   if (view === "backtest" && !state.backtest) runBacktest();
+  if (view === "arena") renderArena();
 }
 
 function setMode(mode) {
@@ -129,6 +131,7 @@ function renderTopBar() {
   $("#modeMessage").textContent = live
     ? `LIVE · ${liveTasks.length} open live tasks · ${st.live_enabled ? "Real funds at risk" : "Execution unavailable"}`
     : `DRY-RUN · ${st.offline ? "Offline sample pools" : st.source === "fallback-sample" ? "Market feed unavailable · sample pools" : "Paper positions"} · 1-click start on any Asymmetrical pool`;
+  if (state.settingsError) $("#modeMessage").textContent = `Settings file problem: ${state.settingsError}. Safe defaults are active and live opens are blocked. Reset settings to continue.`;
 
   // Reconciliation lockout panel
   const blocked = active.filter(t => t.status === "requires_attention");
@@ -220,7 +223,6 @@ async function quickStartPool(poolObj, solAmount) {
         token_mint: poolObj.token_mint,
         bin_step_bps: poolObj.bin_step_bps,
         base_fee_pct: poolObj.base_fee_pct,
-        entry_price: poolObj.token_price_usd || 1.0,
         bins: fcfg.default_bins ?? 1,
         start_sol: solAmount,
         rebalance_delay_sec: fcfg.rebalance_delay_sec ?? 6,
@@ -385,23 +387,36 @@ function renderRadar() {
   }
 }
 
-function renderDepthSvg(bins) {
-  if (!bins || !bins.length) return "";
-  const maxSol = Math.max(...bins.map(b => Number(b.totalSolEq || 0)), 0.1);
-  const w = 100 / bins.length;
-  const rects = bins.map((b, i) => {
-    const val = Number(b.totalSolEq || 0);
-    const h = Math.max(4, (val / maxSol) * 56);
-    const x = (i * w + 1).toFixed(1);
-    const rw = Math.max(2, w - 2).toFixed(1);
-    const y = (62 - h).toFixed(1);
-    const off = Number(b.offset ?? (i - Math.floor(bins.length / 2)));
-    const fill = b.isActive ? "var(--text)" : off < 0 ? "var(--green)" : "var(--yellow)";
-    const label = `Bin ${off >= 0 ? "+" : ""}${off}: ${val.toFixed(2)} SOL${b.isActive ? " (Active)" : ""}`;
-    return `<rect x="${x}" y="${y}" width="${rw}" height="${h.toFixed(1)}" rx="1.2" fill="${fill}"><title>${esc(label)}</title></rect>`;
-  }).join("");
-  return `<svg class="depth-svg" viewBox="0 0 100 64" preserveAspectRatio="none" aria-label="Near-bin liquidity depth">${rects}</svg>`;
+const DEPTH_REFRESH_MS = 30000;
+
+function depthPane(pool) {
+  const box = $("#depthBox");
+  if (!box) return;
+  const entry = state.depth[pool] || {};
+  renderDepth(box, {
+    data: entry.data, error: entry.error,
+    size: Number($("#dSol")?.value) || 0.5, bins: Number($("#dBins")?.value) || 1,
+    task: state.tasks.find(t => t.pool === pool && t.status !== "CLOSED"),
+    picked: state.depthPick, onPick: offset => { state.depthPick = offset; },
+  });
 }
+
+async function loadDepth(pool) {
+  const entry = (state.depth[pool] ??= {});
+  if (state.view !== "radar" || Date.now() - (entry.at || 0) < DEPTH_REFRESH_MS) return;
+  entry.at = Date.now();  // On-chain reads cost RPC calls, so refresh slowly.
+  try {
+    entry.data = await apiJson(`/api/pool/${encodeURIComponent(pool)}/depth`);
+    entry.error = null;
+  } catch (e) {
+    entry.data = null;
+    entry.error = e.message;
+  }
+  if (state.selectedPool === pool) depthPane(pool);
+}
+
+/** Locked params for new tasks, or null when nothing is locked or the user opted out. */
+const activeLock = () => (state.useLock ? state.arena?.strategy?.current : null) || null;
 
 function renderDetail() {
   const pane = $("#detailPane");
@@ -414,9 +429,13 @@ function renderDetail() {
   }
   state.selectedPool = poolObj.pool;
   const fcfg = state.settings?.farmer || {};
-  const lim = fcfg.default_limits || {};
-  const bins = state.draftBins || fcfg.default_bins || 1;
-  const startSol = state.draftSol || fcfg.default_start_sol || 0.5;
+  const lim = { take_profit_pct: 20, stop_loss_pct: -10, trailing_stop_trigger_pct: 10, trailing_stop_drop_pct: 5, ...fcfg.default_limits };
+  const lock = activeLock();
+  const base = lock ? lock.params : { ...lim, bins: fcfg.default_bins || 1, start_sol: fcfg.default_start_sol || 0.5,
+    rebalance_delay_sec: fcfg.rebalance_delay_sec ?? 6 };
+  const bins = state.draftBins || base.bins;
+  const startSol = state.draftSol || base.start_sol;
+  const lockBlocks = lock ? state.arena.strategy.entry_blocks[poolObj.pool] || [] : [];
   const rangePct = (((1 + poolObj.bin_step_bps / 10000) ** bins - 1) * 100).toFixed(2);
   const bestRatio = Math.max(Number(poolObj.fee_binstep_ratio || 0), Number(poolObj.effective_ratio || 0));
   const ilCls = poolObj.il_breakeven_grade === "FAST" ? "pos" : poolObj.il_breakeven_grade === "MOD" ? "warn" : "neg";
@@ -464,6 +483,11 @@ function renderDetail() {
 
     <form class="launch-box" id="launchForm">
       <h3>Quick Start 1-Bin Farmer</h3>
+      ${state.arena?.strategy?.current ? `<div class="lock-row">
+        <span class="badge ${lock ? "badge-OPEN" : "badge-SKIP"}">${lock ? "LOCKED STRATEGY" : "LOCK NOT USED"} ${esc(state.arena.strategy.current.strategy_id)}</span>
+        <button type="button" class="btn" id="lockToggle">${lock ? "Use my defaults" : "Use locked"}</button>
+        ${lock ? `<span class="muted">Tested at ${lock.params.start_sol} SOL · ${lock.params.bins} bin. Other values start an untagged task.</span>` : ""}</div>` : ""}
+      ${lockBlocks.length ? `<div class="refusal"><b>Outside the locked entry rules</b>${esc(lockBlocks.join(" · "))}</div>` : ""}
       <div class="preset-row" role="group" aria-label="SOL size presets">
         ${[0.25, 0.5, 1, 2].map(v => `<button type="button" class="pill-btn sol-preset ${Number(startSol) === v ? "on" : ""}" data-val="${v}">${v} SOL</button>`).join("")}
       </div>
@@ -480,34 +504,27 @@ function renderDetail() {
       <button id="launch" type="submit" class="btn btn-primary btn-block">Start paper task · ${startSol} SOL</button>
 
       <details class="adv-box">
-        <summary>Custom Size &amp; Exit Guardrails <span class="mono muted">TP +${lim.take_profit_pct ?? 20}% · SL ${lim.stop_loss_pct ?? -10}%</span></summary>
+        <summary>Custom Size &amp; Exit Guardrails <span class="mono muted">TP ${base.take_profit_pct ?? "off"}% · SL ${base.stop_loss_pct ?? "off"}%</span></summary>
         <div class="field-row">
           <div class="field"><label for="dSol">Custom SOL</label><input class="input" id="dSol" type="number" step="0.01" min="0.01" value="${startSol}" required /></div>
           <div class="field"><label for="dBins">Custom Bins (1-15)</label><input class="input" id="dBins" type="number" min="1" max="15" value="${bins}" required /></div>
         </div>
         <div class="field-row">
-          <div class="field"><label for="dTp">Take Profit (%)</label><input class="input" id="dTp" type="number" step="1" value="${lim.take_profit_pct ?? 20}" /></div>
-          <div class="field"><label for="dSl">Stop Loss (%)</label><input class="input" id="dSl" type="number" step="1" value="${lim.stop_loss_pct ?? -10}" /></div>
+          <div class="field"><label for="dTp">Take Profit (%)</label><input class="input" id="dTp" type="number" step="any" value="${base.take_profit_pct ?? ""}" /></div>
+          <div class="field"><label for="dSl">Stop Loss (%)</label><input class="input" id="dSl" type="number" step="any" value="${base.stop_loss_pct ?? ""}" /></div>
         </div>
         <div class="field-row">
-          <div class="field"><label for="dTslTrig">TSL Trigger (%)</label><input class="input" id="dTslTrig" type="number" step="1" value="${lim.trailing_stop_trigger_pct ?? 10}" /></div>
-          <div class="field"><label for="dTslDrop">TSL Drop (%)</label><input class="input" id="dTslDrop" type="number" step="1" value="${lim.trailing_stop_drop_pct ?? 5}" /></div>
+          <div class="field"><label for="dTslTrig">TSL Trigger (%)</label><input class="input" id="dTslTrig" type="number" step="any" value="${base.trailing_stop_trigger_pct ?? ""}" /></div>
+          <div class="field"><label for="dTslDrop">TSL Drop (%)</label><input class="input" id="dTslDrop" type="number" step="any" value="${base.trailing_stop_drop_pct ?? ""}" /></div>
         </div>
         <div class="field">
           <label for="dDelay">Anti-Whipsaw Delay (sec)</label>
-          <input class="input" id="dDelay" type="number" min="0" max="120" value="${fcfg.rebalance_delay_sec ?? 6}" />
+          <input class="input" id="dDelay" type="number" min="0" max="600" value="${base.rebalance_delay_sec}" />
         </div>
       </details>
     </form>
 
-    <div class="depth-box">
-      <div class="depth-head">
-        <span class="kv-k">Bin Depth (±5 · ${poolObj.onchain_verified ? "On-Chain" : "Est."})</span>
-        <span class="muted mono">Share ${Number(poolObj.your_share_pct || 0).toFixed(1)}% · MC ${fmtUsd(poolObj.mcap_usd)}</span>
-      </div>
-      ${renderDepthSvg(poolObj.sol_is_x && poolObj.onchain_verified ? poolObj.bins_depth.map(b => ({ ...b, offset: -b.offset })).reverse() : poolObj.bins_depth || [])}
-      <div class="depth-axis"><span>-5 (SOL ↓)</span><span>ACTIVE</span><span>+5 (TOK ↑)</span></div>
-    </div>
+    <div class="depth-box" id="depthBox"></div>
 
     <details class="adv-box">
       <summary>Microstructure Telemetry <span class="mono muted">${esc(poolObj.confidence || "est")}</span></summary>
@@ -520,6 +537,16 @@ function renderDetail() {
         <div><div class="kv-k">Modeled Net EV/h</div><div class="kv-v">${metric(poolObj.modeled_net_ev_hr_pct, "%", 3)}</div></div>
       </div>
     </details>`;
+
+  state.formDirty = false;
+  depthPane(poolObj.pool);
+  loadDepth(poolObj.pool);
+  for (const f of pane.querySelectorAll("#launchForm .input")) f.addEventListener("input", () => { state.formDirty = true; });
+  $("#lockToggle")?.addEventListener("click", () => {
+    state.useLock = !state.useLock;
+    state.draftBins = state.draftSol = null;
+    renderDetail();
+  });
 
   $("#detailWatchBtn")?.addEventListener("click", async () => {
     const res = await apiJson("/api/watchlist/toggle", { method: "POST", body: JSON.stringify({ pool: poolObj.pool }) });
@@ -547,6 +574,7 @@ function renderDetail() {
       $("#dSol").value = String(state.draftSol);
       for (const x of pane.querySelectorAll(".sol-preset")) x.classList.toggle("on", x === b);
       syncLaunchBtn();
+      depthPane(poolObj.pool);
     });
   }
   for (const b of pane.querySelectorAll(".bin-preset")) {
@@ -556,11 +584,13 @@ function renderDetail() {
       for (const x of pane.querySelectorAll(".bin-preset")) x.classList.toggle("on", x === b);
       const rp = (((1 + poolObj.bin_step_bps / 10000) ** state.draftBins - 1) * 100).toFixed(2);
       $("#planPreview").textContent = `BID SOL under price: -${rp}% · Zero-swap ping-pong · Rent ~0.042 SOL`;
+      depthPane(poolObj.pool);
     });
   }
   $("#dSol")?.addEventListener("input", () => {
     state.draftSol = Number($("#dSol").value || 0.5);
     syncLaunchBtn();
+    depthPane(poolObj.pool);
   });
   $("#dBins")?.addEventListener("input", () => {
     state.draftBins = Math.max(1, Math.min(15, Number($("#dBins").value || 1)));
@@ -571,6 +601,22 @@ function renderDetail() {
 
   $("#launchForm")?.addEventListener("submit", async e => {
     e.preventDefault();
+    const read = sel => ($(sel).value === "" ? null : Number($(sel).value));
+    const chosen = {
+      bins: Number($("#dBins").value || 1),
+      rebalance_delay_sec: Number($("#dDelay").value || 0),
+      take_profit_pct: read("#dTp"), stop_loss_pct: read("#dSl"),
+      trailing_stop_trigger_pct: read("#dTslTrig"), trailing_stop_drop_pct: read("#dTslDrop"),
+    };
+    const startSol = Number($("#dSol").value || 0.5);
+    // Only the tested settings, size included, may carry the locked strategy's name.
+    const exact = lock && Object.entries({ ...chosen, start_sol: startSol }).every(([k, v]) => v === (lock.params[k] ?? null));
+    const locked = lock ? {
+      ...(exact ? { strategy_id: lock.strategy_id } : {}),
+      min_oos_bins: lock.params.min_oos_bins, max_consecutive_down_flips: lock.params.max_consecutive_down_flips,
+      max_hold_hours: lock.params.max_hold_hours, crowding_drop_pct: lock.params.crowding_drop_pct,
+    } : {};
+    const { bins: binCount, rebalance_delay_sec, ...limits } = chosen;
     try {
       await apiJson("/api/tasks/create", {
         method: "POST",
@@ -580,19 +626,15 @@ function renderDetail() {
           token_mint: poolObj.token_mint,
           bin_step_bps: poolObj.bin_step_bps,
           base_fee_pct: poolObj.base_fee_pct,
-          entry_price: poolObj.token_price_usd || 1.0,
-          bins: Number($("#dBins").value || 1),
-          start_sol: Number($("#dSol").value || 0.5),
-          rebalance_delay_sec: Number($("#dDelay").value || 6),
+          bins: binCount,
+          start_sol: startSol,
+          rebalance_delay_sec,
           dry_run: $("#dDryRun").checked,
-          limits: {
-            take_profit_pct: $("#dTp").value === "" ? null : Number($("#dTp").value),
-            stop_loss_pct: $("#dSl").value === "" ? null : Number($("#dSl").value),
-            trailing_stop_trigger_pct: $("#dTslTrig").value === "" ? null : Number($("#dTslTrig").value),
-            trailing_stop_drop_pct: $("#dTslDrop").value === "" ? null : Number($("#dTslDrop").value),
-          },
+          limits,
+          ...locked,
         }),
       });
+      state.formDirty = false;
       toast(`Started 1-Bin Farmer on ${poolObj.symbol}/SOL`);
       switchView("farmer");
       await refreshAll();
@@ -644,7 +686,10 @@ function renderFarmer() {
             <strong>#${esc(t.task_id)} ${esc(t.symbol)}/SOL</strong>
             <span class="badge ${running ? "badge-bid" : closed ? "badge-SKIP" : "badge-ask"}">${esc(t.status)}</span>
             ${sideBadge}
-            <span class="badge ${t.dry_run ? "badge-info" : "badge-bid"}">${t.dry_run ? "PAPER" : "LIVE"}</span>
+            <span class="badge ${t.dry_run ? "badge-info" : "badge-danger"}">${t.dry_run ? "PAPER" : "LIVE REAL SOL"}</span>
+            ${t.in_flight ? '<span class="badge badge-CAREFUL">TX IN FLIGHT</span>' : ""}
+            ${t.strategy_id ? `<span class="badge badge-OPEN">${esc(t.strategy_id)}</span>` : ""}
+            ${t.simulated ? '<span class="badge badge-SKIP">SIMULATED</span>' : ""}
             <span class="muted mono">${t.bin_step_bps}bps/${t.base_fee_pct}% (${t.range_pct}%)</span>
           </div>
           <div class="task-actions">
@@ -766,7 +811,8 @@ function renderJournal() {
   const root = $("#journalRoot");
   const s = state.journal?.summary || {};
   const entries = state.journal?.entries || [];
-  $("#journalSummary").textContent = `${s.total_tasks || 0} closed · Win ${Number(s.win_rate_pct || 0).toFixed(1)}% · Net ${fmtSol(s.total_pnl_sol || 0, true)} SOL · Fees ${Number(s.total_fees_sol || 0).toFixed(4)} SOL`;
+  const line = (name, x = {}) => `${name}: ${x.total_tasks || 0} closed · Win ${Number(x.win_rate_pct || 0).toFixed(1)}% · Net ${fmtSol(x.total_pnl_sol, true)} SOL`;
+  $("#journalSummary").textContent = `${line("LIVE REAL SOL", s.live)} | ${line("PAPER", s.paper)}`;
 
   if (!entries.length) {
     root.innerHTML = `<div class="state-box"><h3>No closed tasks yet</h3><p>Close a Paper or Live task to log True Net PnL here.</p></div>`;
@@ -781,7 +827,7 @@ function renderJournal() {
       <tbody>
         ${entries.map(e => `
           <tr>
-            <td><strong>${esc(e.symbol)}/SOL</strong> <span class="badge">${e.bins}b · ${e.dry_run ? "PAPER" : "LIVE"}</span></td>
+            <td><strong>${esc(e.symbol)}/SOL</strong> <span class="badge">${e.bins}b · ${e.dry_run ? "PAPER" : "LIVE REAL SOL"}${e.simulated ? " · SIMULATED" : ""}</span></td>
             <td class="r">${Number(e.initial_sol).toFixed(3)}</td>
             <td class="r pos">${Number(e.fees_sol).toFixed(4)}</td>
             <td class="r ${e.pnl_sol >= 0 ? "pos" : "neg"}"><strong>${fmtSol(e.pnl_sol, true)}</strong> (${fmtPct(e.pnl_pct, true)})</td>
@@ -807,7 +853,7 @@ function renderFeed() {
 
 function hydrateSettings() {
   const c = state.settings;
-  if (!c) return;
+  if (!c || $("#settingsModal").open) return;
   $("#sMinRatio").value = c.screener?.min_fee_binstep_ratio ?? 1.8;
   $("#sMinFee").value = c.screener?.min_base_fee_pct ?? 1.0;
   $("#sMinMc").value = c.screener?.min_mcap_usd ?? 400000;
@@ -863,7 +909,7 @@ async function runBacktest() {
 
 async function refreshAll() {
   try {
-    const [st, sc, tk, jn, cfg, wl, fd] = await Promise.all([
+    const [st, sc, tk, jn, cfg, wl, fd, ar] = await Promise.all([
       apiJson("/api/status"),
       apiJson("/api/screener"),
       apiJson("/api/tasks?all=1"),
@@ -871,20 +917,26 @@ async function refreshAll() {
       apiJson("/api/settings"),
       apiJson("/api/watchlist"),
       apiJson("/api/feed"),
+      apiJson("/api/arena").catch(() => state.arena),
     ]);
     state.status = st;
     state.screener = sc;
     state.tasks = tk.tasks || [];
     state.journal = jn;
     state.settings = cfg.settings;
+    state.settingsError = cfg.error;
+    state.arena = ar;
     state.watchlist = new Set(wl.watchlist || []);
     state.feed = fd.feed || [];
     state.loading = false;
     state.error = null;
     renderTopBar();
     renderRadar();
-    renderDetail();
+    // Keep half-typed launch values. Depth still refreshes underneath.
+    if (state.formDirty || document.activeElement?.id === "depthPick") loadDepth(state.selectedPool);
+    else renderDetail();
     renderFarmer();
+    renderArena(state.arena);
     renderJournal();
     renderFeed();
     hydrateSettings();
@@ -931,7 +983,7 @@ $("#btForm").addEventListener("submit", e => { e.preventDefault(); runBacktest()
 $("#stressTest")?.addEventListener("click", async () => {
   $("#stressOutput").textContent = "Running synthetic 5-mint LOTO stress…";
   try {
-    const res = await apiJson("/api/research/validate", { method: "POST", body: JSON.stringify({ synthetic: true }) });
+    const res = await apiJson("/api/backtest", { method: "POST", body: JSON.stringify({ mode: "stress" }) });
     const wf = res.walk_forward || {};
     $("#stressOutput").textContent = `Synthetic · ${res.validation_status} · ${Object.keys(res.loto || {}).length} mints · P95 DD ${metric(wf.p95_drawdown_pct, "%")} · P99 DD ${metric(wf.p99_drawdown_pct, "%")}`;
   } catch (e) {
@@ -989,8 +1041,10 @@ window.addEventListener("keydown", e => {
   if (e.key === "2") switchView("farmer");
   if (e.key === "3") switchView("backtest");
   if (e.key === "4") switchView("journal");
+  if (e.key === "5") switchView("arena");
   if (e.key === "Escape") $("#actPanel").classList.add("hidden");
 });
 
+initArena({ api: apiJson, notify: toast, refresh: refreshAll });
 refreshAll();
 setInterval(() => { if (!document.hidden) refreshAll(); }, 10000);

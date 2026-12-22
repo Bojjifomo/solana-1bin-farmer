@@ -21,6 +21,21 @@ class TapeRecorder:
         self.directory = Path(data_dir) / "tape"
         self.pending = {}
         self.lock = threading.Lock()
+        self.capped = False
+
+    def _prune(self, opts, today):
+        """Keep the newest days inside both limits. Today's file is never deleted, only paused."""
+        budget = max(1, float(opts.get("max_mb", 4096))) * 1_000_000
+        keep_days = max(1, int(opts.get("retention_days", 14)))
+        files = sorted(self.directory.glob("????-??-??.jsonl"), reverse=True)
+        used = 0
+        for index, path in enumerate(files):
+            size = path.stat().st_size
+            if path.stem != today and (index >= keep_days or used + size > budget):
+                path.unlink()
+                continue
+            used += size
+        self.capped = used >= budget
 
     def record(self, rows, cfg, now):
         opts = cfg.get("recorder", {})
@@ -30,6 +45,9 @@ class TapeRecorder:
         day = datetime.fromtimestamp(now, timezone.utc).date().isoformat()
         with self.lock:
             self.directory.mkdir(parents=True, exist_ok=True)
+            self._prune(opts, day)
+            if self.capped:
+                return
             with (self.directory / f"{day}.jsonl").open("a", encoding="utf-8") as stream:
                 def emit(event):
                     stream.write(json.dumps({"v": 1, "ts": now, **event}, allow_nan=False) + "\n")
