@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#080b10" />
   <title>Solana 1-Bin Farmer · Meteora DLMM</title>
   <link rel="stylesheet" href="/tokens.css?v=4" />
-  <link rel="stylesheet" href="/style.css?v=9" />
+  <link rel="stylesheet" href="/style.css?v=10" />
 </head>
 <body>
   <header class="top">
@@ -14,6 +14,7 @@
     <nav class="topnav" role="tablist" aria-label="Primary views">
       <button type="button" class="tab" role="tab" data-view="radar" aria-selected="true">Radar</button>
       <button type="button" class="tab" role="tab" data-view="farmer" aria-selected="false">Farmer <span class="tab-count" id="taskCount">0</span></button>
+      <button type="button" class="tab" role="tab" data-view="lab" aria-selected="false">Coin Lab</button>
       <button type="button" class="tab" role="tab" data-view="arena" aria-selected="false">Arena <span class="tab-count" id="arenaCount">0</span></button>
       <button type="button" class="tab" role="tab" data-view="backtest" aria-selected="false">Backtest</button>
       <button type="button" class="tab" role="tab" data-view="journal" aria-selected="false">Journal</button>
@@ -88,6 +89,20 @@
           </label>
         </div>
         <div id="farmerRoot"></div>
+      </section>
+
+      <!-- VIEW 6: COIN LAB -->
+      <section id="view-lab" hidden>
+        <form class="bar" id="labForm">
+          <span class="title">COIN LAB</span>
+          <span class="chip paper">PAPER ONLY</span>
+          <span class="muted" id="labNote"></span>
+          <span class="spacer"></span>
+          <select class="select" id="labPool" aria-label="Coin to test" required></select>
+          <label class="check-lbl">SOL <input class="input lab-size" id="labSize" type="number" step="any" min="0.01" max="100" value="0.5" required /></label>
+          <button type="submit" class="btn btn-primary">Test this coin</button>
+        </form>
+        <div id="labRoot"></div>
       </section>
 
       <!-- VIEW 5: PAPER ARENA -->
@@ -196,6 +211,7 @@
   <nav class="bottomnav" aria-label="Mobile navigation">
     <button type="button" data-view="radar" class="on">Radar</button>
     <button type="button" data-view="farmer">Farmer</button>
+    <button type="button" data-view="lab">Lab</button>
     <button type="button" data-view="arena">Arena</button>
     <button type="button" data-view="backtest">Backtest</button>
     <button type="button" data-view="journal">Journal</button>
@@ -272,6 +288,6 @@
   </dialog>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script type="module" src="/app.js?v=10"></script>
+  <script type="module" src="/app.js?v=11"></script>
 </body>
 </html>

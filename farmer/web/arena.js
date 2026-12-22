@@ -1,5 +1,5 @@
 // Paper Arena view: leaderboard, graduation checklist, equity and cost charts, strategy lock.
-import { esc } from "./depth.js?v=1";
+import { esc } from "./depth.js?v=2";
 
 const $ = sel => document.querySelector(sel);
 const view = { ledger: "1.0", selected: null, data: null, formVersion: null };

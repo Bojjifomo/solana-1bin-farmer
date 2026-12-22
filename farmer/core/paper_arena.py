@@ -382,21 +382,9 @@ class PaperArena:
                 self.cycles.append(cycle)
 
     def _finish(self, cycle: PaperCycle) -> None:
-        """Rebuild the PnL independently with `replay_tape`, then journal the cycle once."""
-        report = replay_tape(cycle.fills)
-        replayed = report["cycles"][0]["net_sol"] if len(report["cycles"]) == 1 else None
-        difference = None if replayed is None else abs(replayed - cycle.net_sol)
-        if difference is None or difference > REPLAY_TOLERANCE_SOL:
-            cycle.flag("replay_mismatch")
+        row = closed_row(cycle, "arena")
         self._write_fills(cycle)
-        self.journal.record({
-            "kind": "arena", "dry_run": True, "strategy_id": cycle.strategy_id, "ledger": cycle.ledger,
-            "cycle_id": cycle.cycle_id, "symbol": cycle.symbol, "pool": cycle.pool, "token_mint": cycle.token_mint,
-            "opened_at": cycle.opened_at, "closed_at": cycle.closed_at, "initial_sol": cycle.initial_sol,
-            "entry": cycle.entry, "close_reason": cycle.close_reason, "rebalance_count": cycle.rebalances,
-            "flags": cycle.flags, "unscored_chatter_sol": cycle.unscored_chatter_sol,
-            "route_fee_sol": cycle.route_fee_sol, "pnl_sol": cycle.net_sol,
-            "replay_net_sol": replayed, "fills": len(cycle.fills), **cycle.waterfall()})
+        self.journal.record(row)
         self.last_closed[f"{cycle.strategy_id}:{cycle.ledger}:{cycle.token_mint}"] = cycle.closed_at
 
     def _write_fills(self, cycle: PaperCycle) -> None:
@@ -471,3 +459,19 @@ def eligible(row: dict[str, Any]) -> bool:
     """Checks shared by every preset. Unknown depth or transfer tax never passes."""
     return bool(row.get("depth_verified") and row.get("onchain_verified") and row.get("tax_verified")
                 and row.get("asym_pass") and not row.get("hard_bans") and not row.get("sample"))
+
+
+def closed_row(cycle: PaperCycle, kind: str) -> dict[str, Any]:
+    """Journal row for a closed cycle, after rebuilding its PnL independently with `replay_tape`."""
+    report = replay_tape(cycle.fills)
+    replayed = report["cycles"][0]["net_sol"] if len(report["cycles"]) == 1 else None
+    if replayed is None or abs(replayed - cycle.net_sol) > REPLAY_TOLERANCE_SOL:
+        cycle.flag("replay_mismatch")
+    return {
+        "kind": kind, "dry_run": True, "strategy_id": cycle.strategy_id, "ledger": cycle.ledger,
+        "cycle_id": cycle.cycle_id, "symbol": cycle.symbol, "pool": cycle.pool, "token_mint": cycle.token_mint,
+        "opened_at": cycle.opened_at, "closed_at": cycle.closed_at, "initial_sol": cycle.initial_sol,
+        "entry": cycle.entry, "close_reason": cycle.close_reason, "rebalance_count": cycle.rebalances,
+        "flags": cycle.flags, "unscored_chatter_sol": cycle.unscored_chatter_sol,
+        "route_fee_sol": cycle.route_fee_sol, "pnl_sol": cycle.net_sol,
+        "replay_net_sol": replayed, "fills": len(cycle.fills), **cycle.waterfall()}

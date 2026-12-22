@@ -864,6 +864,15 @@ output.plan-preview { display: block; }
 .arena-lock { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .arena-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 0 10px; }
 
+/* ================= COIN LAB ================= */
+.lab-size { width: 90px; }
+.lab-foot { padding: 0 14px 14px; }
+.lab-spark { display: block; }
+.lab-spark polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; }
+.lab-spark line { stroke: var(--line-strong); }
+#labFromRadar { margin-top: 8px; }
+#labPool { max-width: 100%; }
+
 /* ================= BACKTEST LAB ================= */
 .bt-wrap { padding: 14px 16px; }
 .bt-controls {
@@ -1025,6 +1034,11 @@ dialog.modal::backdrop { background: rgba(4, 6, 10, 0.78); }
 }
 .bottomnav button.on { color: var(--accent); }
 
+@media (min-width: 1081px) and (max-width: 1420px) {
+  .top #verTag { display: none; }
+  .top { gap: 6px; }
+  .top .tab { padding-left: 8px; padding-right: 8px; }
+}
 @media (max-width: 1080px) {
   .workspace { grid-template-columns: 1fr; }
   .left { border-right: none; }

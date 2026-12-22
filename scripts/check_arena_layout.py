@@ -63,6 +63,25 @@ def seed(runtime):
             add(preset, i, f"{'NEW' if new else 'TOK'}{i % (13 if new else 7)}", pnl)
 
 
+def run_lab(runtime):
+    """Three hours of a synthetic market through the real Coin Lab. The feed and quotes are fakes."""
+    from farmer.tests.test_paper_arena import FakeFeed
+
+    lab, rng, now, active = runtime.lab, random.Random(4), time.time() - 3 * 3600, 0
+    rows = runtime.screener.last_rows
+    feed, lab.feed = lab.feed, FakeFeed()
+    lab.feed._pool_meta = lambda pool, at: {"token_x": {"decimals": 6}, "token_y": {"decimals": 6}}
+    lab._swap_cost = lambda *args: 1.4
+    with mock.patch.dict(os.environ, FARMER_OFFLINE="0"), mock.patch("farmer.core.coin_lab.time.time", return_value=now):
+        lab.start(rows[0], 0.5, runtime.settings.load(), {"tax_pct": None})
+        for _ in range(3 * 360):
+            now += 10
+            active += rng.choice((-1, 0, 0, 1))
+            lab.feed.active[rows[0]["pool"]] = active
+            lab.tick(runtime.settings.load(), now=now)
+    lab.feed = feed
+
+
 def verified_depth(pool):
     """An on-chain shaped payload with a wall below the bid and an air pocket at -3."""
     now = time.time()
@@ -99,7 +118,7 @@ def check(browser, base, runtime, width, height, output):
         assert not issues, (name, issues[:8])
         assert not errors, (name, errors)
         if output:
-            page.screenshot(path=output / f"arena-{name}-{width}.png", full_page=width < 640 or name in ("scorecard", "stress"))
+            page.screenshot(path=output / f"arena-{name}-{width}.png", full_page=width < 640 or name in ("scorecard", "stress", "lab"))
 
     page.goto(base)
     nav = ".bottomnav" if width < 640 else ".topnav"
@@ -183,6 +202,21 @@ def check(browser, base, runtime, width, height, output):
     page.click("#unlockBtn")
     page.wait_for_selector("#unlockBtn", state="detached")
 
+    page.click(f'{nav} [data-view="lab"]')
+    page.wait_for_selector("#labRoot table")
+    text = page.inner_text("#labRoot")
+    assert page.locator("#labRoot tbody tr").count() == 9
+    for expected in ("AUTO now follows", "Swapping back costs 1.40%", "Transfer tax is unverified", "chosen in hindsight"):
+        assert expected in text, (expected, text)
+    assert "PAPER ONLY" in page.inner_text("#view-lab")
+    audit("lab")
+    page.click(".lab-stop")
+    page.wait_for_selector(".lab-remove")
+    page.click(".lab-remove")
+    page.wait_for_selector("#labRoot .state-box")
+    audit("lab-empty")
+    page.click(f'{nav} [data-view="arena"]')
+
     # Offline start is refused with a visible reason. The refusal itself logs one 400.
     page.click("#arenaToggle")
     page.locator("#toast", has_text="unavailable offline").wait_for()
@@ -193,7 +227,7 @@ def check(browser, base, runtime, width, height, output):
     cfg = runtime.settings.load()
     assert cfg["farmer"]["default_dry_run"] is True and cfg["auto_spawn"]["enabled"] is False
     page.close()
-    print(f"PASS {width}x{height} depth, scorecard, stress, lock, override, preset edit and prefilled paper launch")
+    print(f"PASS {width}x{height} depth, scorecard, stress, lock, override, preset edit and prefilled paper launch, coin lab")
 
 
 def main():
@@ -208,6 +242,7 @@ def main():
         for width, height in [(390, 844), (1280, 800)]:
             server, runtime = create_server("127.0.0.1", 0, Path(td) / str(width), start_daemon=False)
             seed(runtime)
+            run_lab(runtime)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 check(browser, f"http://127.0.0.1:{server.server_port}", runtime, width, height, output)

@@ -49,6 +49,25 @@ FARMER_OFFLINE=1 python3 scripts/check_layout.py        # needs Playwright + Chr
 FARMER_OFFLINE=1 python3 scripts/check_arena_layout.py
 ```
 
+## Coin Lab
+
+Pick any coin from a live scan, set a size and press **Test this coin**. Everything is on paper.
+
+- Eight placements run at once on the same data: 1, 2 or 3 bins below the active bin, or 3 bins wide,
+  each with two answers to going out of range. **Flip to ask** offers the token one bin up and pays no
+  swap. **Swap to SOL** sells the token and reopens the bid under the new price.
+- Every variant re-enters by itself, after 10 minutes in SOL if it just closed at a loss.
+- **AUTO** starts after 30 minutes and copies whichever variant gained most over the last hour. It holds
+  SOL when none gained. It never sees the future, so judge a coin by AUTO, not by the top row.
+- A position is out of range only once price has left its bin, which is `min_oos_bins: 2` in the farmer
+  settings. At 1, the farmer already moves when price enters the bin, before the full fee is earned.
+- Swaps are charged at a live Jupiter quote. Without one, they pay this pool's own fee plus depth.
+- TP, SL, trailing stop, max hold and the down-flip limit come from your farmer settings when you start.
+- Hand-picked coins may fail the safety checks. The lab then warns but still runs.
+- The lab shares the arena's RPC budget. One coin with the arena stopped gets the most frequent data.
+
+Lab results never count toward graduation. The live executor has no swap-and-re-enter mode.
+
 ## Paper Arena
 
 The arena is off until you press **Start arena**. It needs live market data, the executor's

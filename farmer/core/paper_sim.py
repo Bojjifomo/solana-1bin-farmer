@@ -98,6 +98,7 @@ class Observation:
     volume_30m_sol: float | None = None
     bins: dict[int, dict[str, float]] | None = None  # normalized id -> {"sol", "total"}
     verified: bool = False
+    swap_cost_pct: float | None = None  # Token to SOL loss against `price`, from an executable router quote
 
     def bin_price(self, bin_id: int) -> float:
         return self.price * (1 + self.bin_step_bps / 10_000) ** (bin_id - self.active_bin)
@@ -191,16 +192,19 @@ def fee_asset(side: str, fee_mode: int | None, sol_is_x: bool) -> str:
     return "tok" if side == "buy" else "sol"
 
 
-def detect_oor(side: str, active: int, lower: int, upper: int, min_oos_bins: int) -> str | None:
-    """Same rule the live engine uses, so a locked preset keeps its meaning."""
+def detect_oor(side: str, active: int, lower: int, upper: int, min_oos_bins: int, offset: int = 1) -> str | None:
+    """Same rule the live engine uses, so a locked preset keeps its meaning.
+
+    `offset` is how many bins away from the active bin the position was placed. Live always uses 1.
+    """
     shift = max(1, min_oos_bins)
     if side == "BID_SOL":
         if active <= lower - (shift - 1):
             return "TO_ASK"
-        return "RECENTER_BID" if active >= upper + 1 + shift else None
+        return "RECENTER_BID" if active >= upper + offset + shift else None
     if active >= upper + (shift - 1):
         return "TO_BID"
-    return "RECENTER_ASK" if active <= lower - 1 - shift else None
+    return "RECENTER_ASK" if active <= lower - offset - shift else None
 
 
 def wall_metrics(obs: Observation) -> dict[str, Any]:
@@ -227,6 +231,10 @@ def exit_quote(tokens: float, obs: Observation, slippage_pct: float, multiplier:
     value = max(0.0, tokens) * obs.price
     if value <= 0:
         return {"value": 0.0, "route_fee": 0.0, "impact": 0.0, "cost": 0.0, "depth": "none_needed"}
+    if obs.swap_cost_pct is not None:
+        # A quote better than this pool's price is not credited: it can vanish before landing.
+        cost = min(value, value * max(0.0, obs.swap_cost_pct) / 100 * multiplier)
+        return {"value": value, "route_fee": 0.0, "impact": cost, "cost": cost, "depth": "quoted"}
     fee_pct = obs.effective_fee_pct if obs.effective_fee_pct is not None else obs.base_fee_pct
     route_fee = value * min(100.0, max(0.0, fee_pct or 0.0)) / 100
     left = tokens * (1 - route_fee / value)
@@ -313,6 +321,8 @@ class PaperCycle:
     legs: int = 0
     rebalances: int = 0
     down_flips: int = 0
+    swaps: int = 0
+    placed_offset: int = 1
     oor_since: float | None = None
     peak_pnl_pct: float = 0.0
     share_start: float | None = None
@@ -421,7 +431,7 @@ class PaperCycle:
             self.schedule("CLOSE", obs.ts, costs, reason)
             return "close_requested"
         lower, upper = self.bins[0]["id"], self.bins[-1]["id"]
-        move = detect_oor(self.side, obs.active_bin, lower, upper, p.get("min_oos_bins", 1))
+        move = detect_oor(self.side, obs.active_bin, lower, upper, p.get("min_oos_bins", 1), self.placed_offset)
         if move is None:
             self.oor_since = None
             return "hold"
@@ -435,8 +445,9 @@ class PaperCycle:
 
     def _place(self, obs: Observation, costs: CostModel, side: str, sol: float, tok: float) -> None:
         n = max(1, int(self.params.get("bins", 1)))
-        ids = (range(obs.active_bin - n, obs.active_bin) if side == "BID_SOL"
-               else range(obs.active_bin + 1, obs.active_bin + n + 1))
+        self.placed_offset = off = max(1, int(self.params.get("offset", 1)))
+        ids = (range(obs.active_bin - off - n + 1, obs.active_bin - off + 1) if side == "BID_SOL"
+               else range(obs.active_bin + off, obs.active_bin + off + n))
         rent, known = bin_array_rent(obs, list(ids))
         if rent:
             self.flag("bin_array_initialized")
@@ -560,6 +571,17 @@ class PaperCycle:
         self._spend(costs, 2, costs.meteora_priority_sol)
         self.fee_sol = self.fee_tok = 0.0
         self.bins = []
+        if to_ask and self.params.get("oor_mode") == "swap":
+            self.rebalances += 1
+            self.swaps += 1
+            self.down_flips += action == "TO_ASK"
+            held = self._withhold(obs, tok + self.idle_tok, 2, costs)
+            quote = self._sell_cost(held, obs, costs)
+            self._record(obs, side="sell", tokens=held, price=obs.price, bin_id=obs.active_bin, slippage=quote["cost"])
+            deposit = sol + self.idle_sol + held * obs.price - quote["cost"]
+            self.idle_sol = self.idle_tok = 0.0
+            self._place(obs, costs, "BID_SOL", deposit, 0.0)
+            return "swapped_to_bid"
         arrived = self._withhold(obs, tok, 2 if to_ask else 1, costs)
         self.rebalances += 1
         if to_ask:
@@ -574,30 +596,36 @@ class PaperCycle:
         self._place(obs, costs, "BID_SOL", deposit, 0.0)
         return "rebalanced_to_bid"
 
+    def _sell_cost(self, tokens: float, obs: Observation, costs: CostModel) -> dict[str, Any]:
+        """Charge one token to SOL swap. The caller records the fill and moves the balances."""
+        quote = exit_quote(tokens, obs, costs.jupiter_slippage_pct, costs.multiplier)
+        self._spend(costs, 1, costs.jupiter_priority_sol)
+        if quote["depth"] == "missing":
+            self.flag("exit_depth_missing")
+        elif quote["depth"] == "exhausted":
+            self.flag("exit_beyond_observed_depth")
+        self.exit_slippage_sol += quote["cost"]
+        self.route_fee_sol += quote["route_fee"]
+        return quote
+
     def _settle(self, obs: Observation, costs: CostModel) -> None:
         sol, tok = self.totals()
         self.bins, self.fee_sol, self.fee_tok = [], 0.0, 0.0
         self.idle_sol, self.idle_tok = sol, tok
         self._spend(costs, 1, costs.meteora_priority_sol)
-        quote = {"cost": 0.0, "route_fee": 0.0, "value": 0.0, "depth": "none_needed"}
+        cost = 0.0
         if tok * obs.price > DUST_SOL:
             tok = self._withhold(obs, tok, 2, costs)
             self.idle_tok = tok
-            quote = exit_quote(tok, obs, costs.jupiter_slippage_pct, costs.multiplier)
-            self._spend(costs, 1, costs.jupiter_priority_sol)
-            if quote["depth"] == "missing":
-                self.flag("exit_depth_missing")
-            elif quote["depth"] == "exhausted":
-                self.flag("exit_beyond_observed_depth")
-        self.exit_slippage_sol, self.route_fee_sol = quote["cost"], quote["route_fee"]
+            cost = self._sell_cost(tok, obs, costs)["cost"]
         hours = max(0.0, obs.ts - self.opened_at) / 3600
         self.rent_friction_sol = min(costs.rent_reserve_sol, costs.multiplier * costs.rent_reserve_sol
                                      * costs.rent_apr_pct / 100 / 8760 * hours)
         sells = tok * obs.price > DUST_SOL
         self._record(obs, side="sell" if sells else "buy", tokens=tok if sells else 1e-12, price=obs.price,
-                     bin_id=obs.active_bin, slippage=quote["cost"], terminal=True,
+                     bin_id=obs.active_bin, slippage=cost, terminal=True,
                      refund=costs.rent_reserve_sol - self.rent_friction_sol)
-        self.idle_sol += tok * obs.price - quote["cost"]
+        self.idle_sol += tok * obs.price - cost
         self.idle_tok = 0.0
         self.net_sol = (self.idle_sol - self.initial_sol - self.tx_sol
                         - self.bin_array_rent_sol - self.rent_friction_sol)

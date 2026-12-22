@@ -1,5 +1,6 @@
-import { esc, renderDepth } from "./depth.js?v=1";
-import { initArena, renderArena } from "./arena.js?v=1";
+import { esc, renderDepth } from "./depth.js?v=2";
+import { initArena, renderArena } from "./arena.js?v=2";
+import { initLab, renderLab, startLab } from "./lab.js?v=1";
 
 const state = {
   view: "radar",
@@ -78,6 +79,7 @@ function switchView(view) {
   for (const sec of $$(".left > section")) sec.hidden = sec.id !== `view-${view}`;
   if (view === "backtest" && !state.backtest) runBacktest();
   if (view === "arena") renderArena();
+  if (view === "lab") renderLab();
 }
 
 function setMode(mode) {
@@ -502,6 +504,7 @@ function renderDetail() {
         Dry-Run / Paper Mode ${canLive ? "(uncheck for LIVE)" : "(Live locked until verified)"}
       </label>
       <button id="launch" type="submit" class="btn btn-primary btn-block">Start paper task · ${startSol} SOL</button>
+      <button type="button" class="btn btn-block" id="labFromRadar">Find the best bin in Coin Lab</button>
 
       <details class="adv-box">
         <summary>Custom Size &amp; Exit Guardrails <span class="mono muted">TP ${base.take_profit_pct ?? "off"}% · SL ${base.stop_loss_pct ?? "off"}%</span></summary>
@@ -542,6 +545,10 @@ function renderDetail() {
   depthPane(poolObj.pool);
   loadDepth(poolObj.pool);
   for (const f of pane.querySelectorAll("#launchForm .input")) f.addEventListener("input", () => { state.formDirty = true; });
+  $("#labFromRadar").addEventListener("click", () => {
+    switchView("lab");
+    startLab(poolObj.pool, Number($("#dSol").value) || 0.5);
+  });
   $("#lockToggle")?.addEventListener("click", () => {
     state.useLock = !state.useLock;
     state.draftBins = state.draftSol = null;
@@ -909,7 +916,7 @@ async function runBacktest() {
 
 async function refreshAll() {
   try {
-    const [st, sc, tk, jn, cfg, wl, fd, ar] = await Promise.all([
+    const [st, sc, tk, jn, cfg, wl, fd, ar, lab] = await Promise.all([
       apiJson("/api/status"),
       apiJson("/api/screener"),
       apiJson("/api/tasks?all=1"),
@@ -918,6 +925,7 @@ async function refreshAll() {
       apiJson("/api/watchlist"),
       apiJson("/api/feed"),
       apiJson("/api/arena").catch(() => state.arena),
+      apiJson("/api/lab").catch(() => null),
     ]);
     state.status = st;
     state.screener = sc;
@@ -937,6 +945,7 @@ async function refreshAll() {
     else renderDetail();
     renderFarmer();
     renderArena(state.arena);
+    renderLab(lab, sc.pools || []);
     renderJournal();
     renderFeed();
     hydrateSettings();
@@ -1042,9 +1051,11 @@ window.addEventListener("keydown", e => {
   if (e.key === "3") switchView("backtest");
   if (e.key === "4") switchView("journal");
   if (e.key === "5") switchView("arena");
+  if (e.key === "6") switchView("lab");
   if (e.key === "Escape") $("#actPanel").classList.add("hidden");
 });
 
 initArena({ api: apiJson, notify: toast, refresh: refreshAll });
+initLab({ api: apiJson, notify: toast, refresh: refreshAll });
 refreshAll();
 setInterval(() => { if (!document.hidden) refreshAll(); }, 10000);
