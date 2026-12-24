@@ -211,7 +211,7 @@ class AppRuntime:
         ok = isinstance(result, dict) and result.get("ok") is True
         self.backlog.step(f"live.{action}", ms, ok=ok)
         if not ok:
-            self.backlog.issue(f"live.{action}", (result.get("error") if isinstance(result, dict) else "") or "No answer")
+            self.backlog.issue(f"live.{action}", ((result.get("cause") or result.get("error")) if isinstance(result, dict) else "") or "No answer")
 
     def _event_keys(self) -> dict[tuple, dict[str, Any]]:
         return {(t["task_id"], e["ts"], e["kind"], e["msg"]): t
@@ -223,7 +223,7 @@ class AppRuntime:
         for key in [k for k in keys if k not in self._seen_events]:
             task, (_, _, kind, msg) = keys[key], key
             line = f"{'paper' if task['dry_run'] else 'LIVE'} {task['symbol']} {task['task_id']}: {msg}"
-            if kind in ("ATTENTION", "PREFLIGHT"):
+            if kind in ("ATTENTION", "PREFLIGHT", "CAUSE"):
                 self.backlog.issue(f"task.{kind.lower()}", line)
             else:
                 self.backlog.action(kind, line)
@@ -289,6 +289,15 @@ class AppRuntime:
                 self.backlog.issue("rehearsal", f"{step['name']}: {step['detail']}")
         self.backlog.set_rehearsal(result)
         return self.backlog.rehearsal
+
+    def note_error(self, where: str, exc: object) -> None:
+        """Keep the cause of a failure visible. The same failure in a row is kept once, with a count."""
+        detail = f"{type(exc).__name__}: {exc}" if isinstance(exc, BaseException) else str(exc)
+        msg = f"{where}: {node_bridge.scrub(detail)}"
+        with self._state_lock:
+            old = next((r for r in self.feed if r["kind"] == "ERROR" and r["msg"] == msg), None)
+            row = {"ts": int(time.time()), "kind": "ERROR", "msg": msg, "count": (old or {}).get("count", 0) + 1}
+            self.feed = [row, *(r for r in self.feed if r is not old)][:40]
 
     def stop(self) -> None:
         self._stop_evt.set()
@@ -448,12 +457,16 @@ class AppRuntime:
                     try:
                         self.engine.step_task(tid, new_active_bin_id=int(st["activeBinId"]),
                                               new_price=float(st["activePrice"]), cfg=cfg, position=st)
-                    except (RuntimeError, ValueError):
+                    except (RuntimeError, ValueError) as exc:
                         self.push_feed("ATTENTION", f"Review execution for task {tid}")
+                        self.note_error(f"task {tid}", exc)
+                else:
+                    self.note_error(f"position read {tid}", st.get("cause") or st.get("error") or "no answer")
 
     def _loop_failed(self, name: str, exc: Exception) -> None:
         self.backlog.failure(f"loop.{name}", exc)
         self.loop_errors[name] = {"ts": int(time.time()), "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+        self.note_error(f"background {name}", exc)
 
     def _run_loop(self, name: str, work, section: str, key: str, default: float, minimum: float) -> None:
         while not self._stop_evt.is_set():
@@ -612,7 +625,9 @@ def make_handler(runtime: AppRuntime):
                 self._crashed(exc)
 
         def _crashed(self, exc: Exception) -> None:
-            runtime.backlog.failure(urllib.parse.urlparse(self.path).path, exc)
+            path = urllib.parse.urlparse(self.path).path
+            runtime.backlog.failure(path, exc)
+            runtime.note_error(f"{self.command} {path}", exc)
             self._logged = True
             self._send_json({"ok": False, "error": str(exc) or type(exc).__name__}, 500)
 
@@ -1008,6 +1023,7 @@ def make_handler(runtime: AppRuntime):
             except BadRequest as exc:
                 self._send_json({"ok": False, "error": str(exc)}, exc.status)
             except (ValueError, KeyError, TypeError, OverflowError) as exc:
+                runtime.note_error(f"POST {path}", exc)
                 self._send_json({"ok": False, "error": str(exc)}, 400)
             except (BrokenPipeError, ConnectionResetError):
                 raise

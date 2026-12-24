@@ -54,6 +54,8 @@ class TestWebServer(unittest.TestCase):
             self._req("/api/tasks/create", "POST", {"pool": row["pool"], "dry_run": False})
         self.assertEqual(refused.exception.code, 400)
         self.assertFalse(self.runtime.engine.tasks)
+        _, log = self._req("/api/feed")
+        self.assertTrue(any(e["kind"] == "ERROR" and "POST /api/tasks/create: ValueError" in e["msg"] for e in log["feed"]))
         _, report = self._req("/api/backtest", "POST", {"mode": "tape", "events": [row]})
         self.assertEqual(report["status"], "unscorable")
 

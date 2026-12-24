@@ -169,6 +169,12 @@ class TestBacklogApi(WebCase):
             self.assertEqual(self.req("/api/journal")[0], 500)
         issue = next(i for i in self.req("/api/backlog")[1]["issues"] if i["area"] == "/api/journal")
         self.assertIn("server.py", issue["detail"])
+        self.assertTrue(any("GET /api/journal: RuntimeError: bad row" in e["msg"] for e in self.runtime.feed))
+
+    def test_the_reason_behind_an_unknown_outcome_is_reported(self):
+        self.runtime.engine.on_live_call("close_task", 90_000, {"ok": False, "error": "confirmation_unknown", "cause": "Executor timeout after 90s"})
+        issue = next(i for i in self.req("/api/backlog")[1]["issues"] if i["area"] == "live.close_task")
+        self.assertIn("Executor timeout after 90s", str(issue))
 
     def test_rehearsal_is_live_scan_only_and_hides_the_owner(self):
         pool = self.runtime.screener.last_rows[0]["pool"]

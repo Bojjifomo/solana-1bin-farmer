@@ -132,6 +132,13 @@ class FarmerTask:
         return cls(**clean)
 
 
+def _cause(action: str, res: Any, exc: Exception) -> str:
+    """Why a live step stopped. Goes to the event log only, never into the decision to continue."""
+    res = res if isinstance(res, dict) else {}
+    said = res.get("cause") or res.get("error")
+    return node_bridge.scrub(f"{action}: {type(exc).__name__}: {exc}" + (f" | executor: {said}" if said else ""), 400)
+
+
 def serialized(fn):
     @wraps(fn)
     def call(self, *args, **kwargs):
@@ -283,6 +290,7 @@ class FarmerEngine:
         task.reconciliation = []
         self.tasks[task.task_id] = task
         self._save()  # Write ahead of the subprocess, including a brand new open.
+        res: dict[str, Any] = {}
         self._publish(in_flight=task, previous=previous)
         try:
             if args[1] in ("rebalance_to_ask", "close_task"):
@@ -341,16 +349,18 @@ class FarmerEngine:
                     or (args[1] != "close_task" and not res.get("position"))
                     or (args[1] == "close_task" and not res.get("swap", {}).get("ok"))):
                 raise ValueError("Reconciliation required")
-        except ValueError:
+        except ValueError as exc:
             if task.status != "requires_attention" or task.task_id not in self.tasks:
                 raise
             self._read_receipts(task)
             task.add_event("ATTENTION", "Check signatures and positions before any further action")
+            task.add_event("CAUSE", _cause(args[1], res, exc))
             self._save()
             raise RuntimeError("confirmation_unknown: reconciliation required")
         except Exception as exc:
             self._read_receipts(task)
             task.add_event("ATTENTION", "Check signatures and positions before any further action")
+            task.add_event("CAUSE", _cause(args[1], res, exc))
             self._save()
             raise RuntimeError("confirmation_unknown: reconciliation required") from exc
         task.tx_costs_sol += res["feeLamports"] / 1e9
