@@ -69,6 +69,11 @@
   --dur: 150ms;
 }
 
+/* Fingers need 44px. A mouse does not, and smaller controls leave room for the data. */
+@media (min-width: 1081px) and (pointer: fine) {
+  :root { --touch: 34px; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

@@ -1,195 +1,201 @@
 <!doctype html>
-<html lang="en">
+<html lang="id">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#080b10" />
-  <title>Solana 1-Bin Farmer · Meteora DLMM</title>
-  <link rel="stylesheet" href="/tokens.css?v=4" />
-  <link rel="stylesheet" href="/style.css?v=12" />
+  <title>1-Bin Farmer</title>
+  <link rel="stylesheet" href="/tokens.css?v=5" />
+  <link rel="stylesheet" href="/style.css?v=13" />
 </head>
 <body>
   <header class="top">
-    <div class="brand">◈ 1-BIN <b>FARMER</b> <small id="verTag">v1.0.0</small></div>
-    <nav class="topnav" role="tablist" aria-label="Primary views">
-      <button type="button" class="tab" role="tab" data-view="radar" aria-selected="true">Radar</button>
-      <button type="button" class="tab" role="tab" data-view="farmer" aria-selected="false">Farmer <span class="tab-count" id="taskCount">0</span></button>
-      <button type="button" class="tab" role="tab" data-view="lab" aria-selected="false">Coin Lab</button>
-      <button type="button" class="tab" role="tab" data-view="arena" aria-selected="false">Arena <span class="tab-count" id="arenaCount">0</span></button>
-      <button type="button" class="tab" role="tab" data-view="backtest" aria-selected="false">Backtest</button>
-      <button type="button" class="tab" role="tab" data-view="journal" aria-selected="false">Journal</button>
+    <button type="button" class="brand" data-view="home" aria-label="1-Bin Farmer, buka Beranda">◈ 1-BIN<b> FARMER</b></button>
+    <nav class="topnav" aria-label="Menu utama">
+      <button type="button" class="tab" data-group="home">Beranda</button>
+      <button type="button" class="tab" data-group="radar">Cari koin</button>
+      <button type="button" class="tab" data-group="farmer">Posisi <span class="tab-count" data-count="tasks">0</span></button>
+      <button type="button" class="tab" data-group="study">Riset</button>
     </nav>
-    <div class="stat">dep <b id="stDeployed">0.00</b></div>
-    <div class="stat">liq <b id="stStacked">0.00</b></div>
-    <div class="stat">fee <b class="pos" id="stFees">0.000</b></div>
-    <div class="stat">pnl <b id="stPnl">+0.000</b></div>
     <div class="spacer"></div>
-    <button type="button" class="chip" id="btnBacklog" title="Today's errors, notes and activity">Backlog <span class="tab-count" id="backlogCount">0</span></button>
-    <button type="button" class="chip" id="btnFeed" title="Live activity feed">Feed</button>
-    <button type="button" class="chip" id="btnSettings" title="Screener & Farmer settings">⚙</button>
-    <span class="chip paper" id="modeChip">DRY-RUN</span>
-    <span class="chip info" id="walletChip">Read only</span>
-    <span class="chip live" id="regimeChip">● --</span>
+    <span class="chip paper" id="modeChip" title="Paper: semua simulasi, uang asli nggak dipakai">PAPER</span>
+    <span class="chip info" id="walletChip">Tanpa wallet</span>
+    <button type="button" class="chip" id="btnBacklog" title="Error, catatan, dan aktivitas hari ini">Backlog <span class="tab-count" id="backlogCount">0</span></button>
+    <button type="button" class="chip" id="btnFeed" title="Aktivitas live">Aktivitas</button>
+    <button type="button" class="chip" id="btnSettings" aria-label="Pengaturan" title="Pengaturan">⚙</button>
   </header>
 
-  <div class="practicebar" id="practiceBar">
-    <span id="modeMessage" role="status">Checking execution mode…</span>
-    <button type="button" class="btn" id="btnQuickScan">Scan Now</button>
-  </div>
+  <div class="practicebar" id="practiceBar" role="status" hidden><span id="modeMessage"></span></div>
 
-  <div class="stale-bar" id="staleBar" role="alert" hidden><b>Restart the server</b>It is still running older code than this page, so new buttons will fail. On the Mac: <span class="mono">launchctl kickstart -k gui/$(id -u)/com.bojjifomo.solana-1bin-farmer</span></div>
-  <section id="attention" aria-label="Transaction reconciliation" role="alert" hidden></section>
+  <div class="stale-bar" id="staleBar" role="alert" hidden><b>Server perlu di-restart</b>Server masih jalan pakai kode lama, jadi tombol baru bakal gagal. Di Mac: <span class="mono">launchctl kickstart -k gui/$(id -u)/com.bojjifomo.solana-1bin-farmer</span></div>
+  <section id="attention" aria-label="Transaksi perlu dicek" role="alert" hidden></section>
 
-  <main class="workspace">
-    <!-- LEFT MASTER PANE -->
+  <main class="workspace single">
     <div class="left">
-      <!-- VIEW 1: ASYMMETRICAL 1-BIN RADAR -->
-      <section id="view-radar">
+      <nav class="subnav" id="subnav" aria-label="Bagian" hidden></nav>
+
+      <section id="view-home">
+        <div id="homeRoot" class="page"></div>
+      </section>
+
+      <!-- RADAR -->
+      <section id="view-radar" hidden>
         <div class="bar">
-          <span class="title">ASYMMETRICAL RADAR</span>
-          <div class="seg" id="modeSeg" role="group" aria-label="Pool filter mode">
-            <button type="button" data-m="asym" class="on">ASYM <span class="seg-n" id="nAsym">0</span></button>
-            <button type="button" data-m="triggers">TRIGGERS <span class="seg-n" id="nTrig">0</span></button>
-            <button type="button" data-m="watch">WATCH <span class="seg-n" id="nWatch">0</span></button>
-            <button type="button" data-m="all">ALL <span class="seg-n" id="nAll">0</span></button>
+          <h1 class="title">Cari koin</h1>
+          <div class="seg" id="modeSeg" role="group" aria-label="Saring pool">
+            <button type="button" data-m="asym" class="on">Lolos <span class="seg-n" id="nAsym">0</span></button>
+            <button type="button" data-m="triggers">Sinyal <span class="seg-n" id="nTrig">0</span></button>
+            <button type="button" data-m="watch">Pantauan <span class="seg-n" id="nWatch">0</span></button>
+            <button type="button" data-m="all">Semua <span class="seg-n" id="nAll">0</span></button>
           </div>
           <span class="spacer"></span>
-          <div class="seg" id="winSeg" role="group" aria-label="Volume window">
+          <span class="muted" id="regimeChip"></span>
+          <button type="button" class="btn" id="btnQuickScan">Scan ulang</button>
+        </div>
+        <div class="bar filters">
+          <input class="input search-input" aria-label="Cari pool" id="qSearch" type="search" placeholder="Cari nama atau alamat pool" autocomplete="off" />
+          <div class="seg" id="winSeg" role="group" aria-label="Rentang volume">
             <button type="button" data-w="5m">5m</button>
             <button type="button" data-w="1h" class="on">1h</button>
             <button type="button" data-w="6h">6h</button>
             <button type="button" data-w="24h">24h</button>
           </div>
-        </div>
-        <div class="bar filters">
-          <input class="input search-input" aria-label="Search pools" id="qSearch" type="search" placeholder="Search token or pool address (/)" autocomplete="off" />
           <label class="check-lbl">
-            Min Ratio
+            Fee min.
             <select class="select" id="minRatioFilter">
-              <option value="0">All</option>
-              <option value="1.5">1.5x+</option>
-              <option value="1.8" selected>1.8x+</option>
-              <option value="2">2.0x+</option>
+              <option value="0">bebas</option>
+              <option value="1.5">1,5× bin</option>
+              <option value="1.8" selected>1,8× bin</option>
+              <option value="2">2× bin</option>
             </select>
           </label>
           <span class="spacer"></span>
-          <button type="button" class="btn" id="columnToggle" aria-pressed="false">Microstructure</button>
-          <span class="muted mono" id="scanMeta">--</span>
+          <button type="button" class="btn" id="columnToggle" aria-pressed="false">Data mikro</button>
+          <span class="muted" id="scanMeta">--</span>
         </div>
-        <div class="tablewrap" id="radarRoot"></div>
+        <div id="radarRoot"></div>
       </section>
 
-      <!-- VIEW 2: FARMER TASKS -->
+      <!-- FARMER TASKS -->
       <section id="view-farmer" hidden>
         <div class="bar">
-          <span class="title">1-BIN FARMER TASKS</span>
-          <span class="muted">Zero-swap BID ⇄ ASK ping-pong · fees stacked automatically</span>
+          <h1 class="title">Posisi</h1>
+          <span class="muted">Naruh SOL di bawah harga, jual lagi di atasnya, fee kekumpul otomatis</span>
           <span class="spacer"></span>
           <label class="check-lbl">
             <input type="checkbox" id="showClosed" />
-            Show closed
+            Tampilkan yang sudah ditutup
           </label>
         </div>
+        <dl class="figures" id="farmerTotals">
+          <div><dt>Modal terpasang</dt><dd id="stDeployed">0.00</dd></div>
+          <div><dt>Nilai sekarang</dt><dd id="stStacked">0.00</dd></div>
+          <div><dt>Fee terkumpul</dt><dd id="stFees">0.000</dd></div>
+          <div><dt>Untung/rugi</dt><dd id="stPnl">+0.000</dd></div>
+        </dl>
         <div id="farmerRoot"></div>
       </section>
 
-      <!-- VIEW 7: BACKLOG -->
+      <!-- BACKLOG -->
       <section id="view-backlog" hidden>
         <div class="bar">
-          <span class="title">BACKLOG</span>
-          <span class="muted">Today only. Deleted at midnight.</span>
+          <h1 class="title">Backlog</h1>
+          <span class="muted">Cuma hari ini, otomatis kehapus tengah malam.</span>
           <span class="spacer"></span>
-          <button type="button" class="btn btn-primary" id="copyReport">Copy report for Claude</button>
+          <button type="button" class="btn btn-primary" id="copyReport">Copy laporan buat Claude</button>
         </div>
         <div class="arena-section" id="reportBox" hidden>
-          <label for="reportText">Report</label>
+          <label for="reportText">Laporan</label>
           <textarea class="input backlog-text" id="reportText" rows="8" readonly></textarea>
         </div>
         <form class="arena-section" id="noteForm">
-          <label for="noteText">What went wrong, or what should be better?</label>
+          <label for="noteText">Apa yang error, atau yang perlu diperbaiki?</label>
           <textarea class="input backlog-text" id="noteText" rows="3" maxlength="2000" required></textarea>
-          <button type="submit" class="btn">Save note</button>
+          <button type="submit" class="btn">Simpan catatan</button>
         </form>
         <form class="arena-section" id="rehearseForm">
-          <div class="arena-title"><h2>Live rehearsal</h2><span class="muted">Builds the real transaction and has the chain simulate it. Never signs, never sends.</span></div>
+          <div class="arena-title"><h2>Gladi live</h2><span class="muted">Menyusun transaksi asli lalu disimulasikan di chain. Nggak pernah ditandatangani atau dikirim.</span></div>
           <div class="backlog-row">
-            <select class="select" id="rehearsePool" aria-label="Pool to rehearse" required></select>
+            <select class="select" id="rehearsePool" aria-label="Pool untuk gladi" required></select>
             <label class="check-lbl">SOL <input class="input lab-size" id="rehearseSize" type="number" step="any" min="0.01" max="100" value="0.5" required /></label>
-            <input class="input" id="rehearseOwner" placeholder="Public wallet address (optional)" aria-label="Public wallet address, optional" autocomplete="off" />
-            <button type="submit" class="btn" id="rehearseBtn">Rehearse live open</button>
+            <input class="input" id="rehearseOwner" placeholder="Alamat wallet publik (opsional)" aria-label="Alamat wallet publik, opsional" autocomplete="off" />
+            <button type="submit" class="btn" id="rehearseBtn">Mulai gladi</button>
           </div>
         </form>
         <div id="backlogRoot"></div>
       </section>
 
-      <!-- VIEW 6: COIN LAB -->
-      <section id="view-lab" hidden>
+      <!-- MODEL STUDY -->
+      <section id="view-study" hidden>
         <div class="bar">
-          <span class="title">MODEL STUDY</span>
-          <span class="chip paper">PAPER ONLY</span>
+          <h1 class="title">Model Study</h1>
           <span class="muted" id="studyNote"></span>
           <span class="spacer"></span>
-          <button type="button" class="btn" id="studyCopy">Copy study report</button>
-          <button type="button" class="btn btn-primary" id="studyToggle">Start study</button>
+          <button type="button" class="btn" id="studyCopy">Copy laporan</button>
+          <button type="button" class="btn btn-primary" id="studyToggle">Mulai studi</button>
         </div>
-        <textarea class="input" id="studyReport" rows="6" readonly hidden aria-label="Study report"></textarea>
-        <div id="studyRoot" class="arena-section"></div>
+        <div class="page">
+          <textarea class="input backlog-text" id="studyReport" rows="6" readonly hidden aria-label="Laporan studi"></textarea>
+          <div id="studyRoot"></div>
+        </div>
+      </section>
+
+      <!-- COIN LAB -->
+      <section id="view-lab" hidden>
         <form class="bar" id="labForm">
-          <span class="title">COIN LAB</span>
-          <span class="chip paper">PAPER ONLY</span>
+          <h1 class="title">Coin Lab</h1>
           <span class="muted" id="labNote"></span>
           <span class="spacer"></span>
-          <select class="select" id="labPool" aria-label="Coin to test" required></select>
+          <select class="select" id="labPool" aria-label="Koin yang mau dites" required></select>
           <label class="check-lbl">SOL <input class="input lab-size" id="labSize" type="number" step="any" min="0.01" max="100" value="0.5" required /></label>
-          <button type="submit" class="btn btn-primary">Test this coin</button>
+          <button type="submit" class="btn btn-primary">Tes koin ini</button>
         </form>
         <div id="labRoot"></div>
       </section>
 
-      <!-- VIEW 5: PAPER ARENA -->
+      <!-- PAPER ARENA -->
       <section id="view-arena" hidden>
         <div class="bar">
-          <span class="title">GRADUATION SCORECARD</span>
-          <span class="chip paper">PAPER ARENA</span>
-          <span class="muted" id="arenaNote" role="status">Loading…</span>
+          <h1 class="title">Paper Arena</h1>
+          <span class="muted" id="arenaNote" role="status">Memuat…</span>
           <span class="spacer"></span>
           <span class="muted mono" id="arenaRpc"></span>
-          <div class="seg" id="ledgerSeg" role="group" aria-label="Cost ledger">
-            <button type="button" data-l="1.0" class="on" aria-pressed="true">1.0× Base</button>
-            <button type="button" data-l="1.5" aria-pressed="false">1.5× Stress</button>
+          <div class="seg" id="ledgerSeg" role="group" aria-label="Hitungan biaya">
+            <button type="button" data-l="1.0" class="on" aria-pressed="true">Biaya normal</button>
+            <button type="button" data-l="1.5" aria-pressed="false">Biaya 1,5×</button>
           </div>
-          <button type="button" class="btn btn-primary" id="arenaToggle">Start arena</button>
+          <button type="button" class="btn btn-primary" id="arenaToggle">Mulai arena</button>
         </div>
         <div id="arenaRoot"></div>
         <details class="adv-box">
-          <summary>Customize preset D <span class="muted">Saving starts a new version with zero cycles</span></summary>
+          <summary>Atur preset D <span class="muted">Disimpan sebagai versi baru, mulai dari nol</span></summary>
           <form id="controlForm">
             <div class="arena-fields">
               <div class="field"><label for="p_take_profit_pct">Take profit (%)</label><input class="input" id="p_take_profit_pct" type="number" step="any" min="0" /></div>
               <div class="field"><label for="p_stop_loss_pct">Stop loss (%)</label><input class="input" id="p_stop_loss_pct" type="number" step="any" max="0" /></div>
-              <div class="field"><label for="p_rebalance_delay_sec">Rebalance delay (s)</label><input class="input" id="p_rebalance_delay_sec" type="number" min="0" max="600" required /></div>
-              <div class="field"><label for="p_max_hold_hours">Max hold (h)</label><input class="input" id="p_max_hold_hours" type="number" step="any" min="0.1" max="72" required /></div>
-              <div class="field"><label for="p_crowding_drop_pct">Exit when share falls (%)</label><input class="input" id="p_crowding_drop_pct" type="number" step="any" min="1" max="99" /></div>
-              <div class="field"><label for="p_min_effective_ratio">Min fee / bin step</label><input class="input" id="p_min_effective_ratio" type="number" step="any" min="0" /></div>
-              <div class="field"><label for="p_min_wall_ratio">Min support wall (×)</label><input class="input" id="p_min_wall_ratio" type="number" step="any" min="0" /></div>
+              <div class="field"><label for="p_rebalance_delay_sec">Jeda pindah bin (dtk)</label><input class="input" id="p_rebalance_delay_sec" type="number" min="0" max="600" required /></div>
+              <div class="field"><label for="p_max_hold_hours">Maks. hold (jam)</label><input class="input" id="p_max_hold_hours" type="number" step="any" min="0.1" max="72" required /></div>
+              <div class="field"><label for="p_crowding_drop_pct">Keluar kalau porsi turun (%)</label><input class="input" id="p_crowding_drop_pct" type="number" step="any" min="1" max="99" /></div>
+              <div class="field"><label for="p_min_effective_ratio">Min. fee ÷ bin step</label><input class="input" id="p_min_effective_ratio" type="number" step="any" min="0" /></div>
+              <div class="field"><label for="p_min_wall_ratio">Min. tembok beli (×)</label><input class="input" id="p_min_wall_ratio" type="number" step="any" min="0" /></div>
             </div>
-            <button type="submit" class="btn">Save new version</button>
-            <button type="button" class="btn" id="controlReset">Follow my settings</button>
+            <button type="submit" class="btn">Simpan versi baru</button>
+            <button type="button" class="btn" id="controlReset">Ikuti pengaturan gue</button>
           </form>
         </details>
       </section>
 
-      <!-- VIEW 3: BACKTEST LAB -->
+      <!-- BACKTEST LAB -->
       <section id="view-backtest" hidden>
         <div class="bar">
-          <span class="title">OPEN / EXIT BACKTEST LAB</span>
-          <span class="badge badge-CAREFUL">NOT EVIDENCE</span>
-          <span class="muted">Synthetic paths with illustrative fees. Results here never count toward graduation.</span>
+          <h1 class="title">Backtest</h1>
+          <span class="badge badge-CAREFUL">BUKAN BUKTI</span>
+          <span class="muted">Harga buatan dengan fee contoh, cuma buat bandingin aturan keluar.</span>
         </div>
         <div class="bt-wrap">
           <form class="bt-controls" id="btForm">
             <div class="field">
-              <label for="btBinStep">Bin Step (bps)</label>
+              <label for="btBinStep">Bin step</label>
               <select class="select" id="btBinStep">
                 <option value="80">80 bps (0.8%)</option>
                 <option value="100" selected>100 bps (1.0%)</option>
@@ -197,7 +203,7 @@
               </select>
             </div>
             <div class="field">
-              <label for="btFee">Base Fee (%)</label>
+              <label for="btFee">Fee dasar</label>
               <select class="select" id="btFee">
                 <option value="0.5">0.5%</option>
                 <option value="1.0">1.0%</option>
@@ -210,59 +216,52 @@
               <input class="input" id="btBins" type="number" min="1" max="15" value="1" />
             </div>
             <div class="field">
-              <label for="btSol">Start SOL</label>
+              <label for="btSol">Modal SOL</label>
               <input class="input" id="btSol" type="number" step="0.25" min="0.1" value="1.0" />
             </div>
             <div class="field">
-              <label for="btTax">Token-2022 Tax (%)</label>
+              <label for="btTax">Pajak token (%)</label>
               <input class="input" id="btTax" type="number" step="0.5" min="0" max="10" value="0" />
             </div>
-            <button type="submit" class="btn btn-primary">Run 5-Regime Backtest</button>
+            <button type="submit" class="btn btn-primary">Jalankan backtest</button>
           </form>
           <div class="bt-subbar">
-            <button type="button" class="btn" id="stressTest">Run synthetic stress · 5 mints</button>
+            <button type="button" class="btn" id="stressTest">Uji stres buatan, 5 koin</button>
             <div id="stressOutput" class="muted mono" role="status"></div>
           </div>
           <div id="btRoot"></div>
         </div>
       </section>
 
-      <!-- VIEW 4: JOURNAL -->
+      <!-- JOURNAL -->
       <section id="view-journal" hidden>
         <div class="bar">
-          <span class="title">TRADE JOURNAL</span>
-          <span class="muted mono" id="journalSummary">--</span>
+          <h1 class="title">Riwayat</h1>
+          <span class="muted" id="journalSummary"></span>
           <span class="spacer"></span>
-          <a class="btn" href="/api/journal.csv" download="solana-1bin-journal.csv">Export CSV</a>
+          <a class="btn" href="/api/journal.csv" download="solana-1bin-journal.csv">Unduh CSV</a>
         </div>
-        <div class="tablewrap" id="journalRoot"></div>
+        <div id="journalRoot"></div>
       </section>
     </div>
 
     <!-- RIGHT DETAIL & 1-CLICK LAUNCH DRAWER (LP-Terminal style, 440px) -->
-    <aside class="right" id="detailPane" aria-label="Pool detail and 1-bin launch plan">
-      <div class="state-box">
-        <h3>Select a pool</h3>
-        <p>Click any asymmetrical pool on the left to inspect its checklist and launch a 1-Bin Farmer task.</p>
-      </div>
+    <aside class="right" id="detailPane" aria-label="Detail koin">
     </aside>
   </main>
 
-  <!-- MOBILE BOTTOM NAV -->
-  <nav class="bottomnav" aria-label="Mobile navigation">
-    <button type="button" data-view="radar" class="on">Radar</button>
-    <button type="button" data-view="farmer">Farmer</button>
-    <button type="button" data-view="lab">Lab</button>
-    <button type="button" data-view="arena">Arena</button>
-    <button type="button" data-view="backtest">Backtest</button>
-    <button type="button" data-view="journal">Journal</button>
+  <nav class="bottomnav" aria-label="Menu utama">
+    <button type="button" data-group="home">Beranda</button>
+    <button type="button" data-group="radar">Cari koin</button>
+    <button type="button" data-group="farmer">Posisi <span class="tab-count" data-count="tasks">0</span></button>
+    <button type="button" data-group="study">Riset</button>
   </nav>
 
   <!-- CORNER ACTIVITY FEED -->
-  <aside class="actpanel hidden" id="actPanel" aria-label="Live activity feed">
+  <aside class="actpanel hidden" id="actPanel" aria-label="Aktivitas live">
     <div class="actpanel-head">
-      <span>Live Activity Feed</span>
-      <button type="button" class="btn" id="closeFeedBtn">Close</button>
+      <span>Aktivitas live</span>
+      <button type="button" class="btn" id="closeFeedBtn">Tutup</button>
     </div>
     <div id="actList"></div>
   </aside>
@@ -271,39 +270,39 @@
   <dialog class="modal" id="settingsModal" aria-labelledby="settingsTitle">
     <form id="settingsForm">
       <div class="modal-head">
-        <h2 id="settingsTitle">Screener &amp; Farmer Settings</h2>
-        <button type="button" class="btn" id="closeSettingsBtn">Close</button>
+        <h2 id="settingsTitle">Pengaturan</h2>
+        <button type="button" class="btn" id="closeSettingsBtn">Tutup</button>
       </div>
       <div class="modal-body">
         <div class="field-row">
-          <div class="field"><label for="sMinRatio">Min Fee / BinStep</label><input class="input" id="sMinRatio" type="number" step="0.1" /></div>
-          <div class="field"><label for="sMinFee">Min Base Fee (%)</label><input class="input" id="sMinFee" type="number" step="0.1" /></div>
+          <div class="field"><label for="sMinRatio">Min. fee ÷ bin step</label><input class="input" id="sMinRatio" type="number" step="0.1" /></div>
+          <div class="field"><label for="sMinFee">Min. fee dasar (%)</label><input class="input" id="sMinFee" type="number" step="0.1" /></div>
         </div>
         <div class="field-row">
-          <div class="field"><label for="sMinMc">Min Market Cap ($)</label><input class="input" id="sMinMc" type="number" step="50000" /></div>
-          <div class="field"><label for="sMinVol1h">Min Vol 1h ($)</label><input class="input" id="sMinVol1h" type="number" step="1000" /></div>
+          <div class="field"><label for="sMinMc">Min. market cap ($)</label><input class="input" id="sMinMc" type="number" step="50000" /></div>
+          <div class="field"><label for="sMinVol1h">Min. volume 1 jam ($)</label><input class="input" id="sMinVol1h" type="number" step="1000" /></div>
         </div>
         <div class="field-row">
-          <div class="field"><label for="fBins">Default Bins</label><input class="input" id="fBins" type="number" min="1" max="15" /></div>
-          <div class="field"><label for="fStartSol">Default Start SOL</label><input class="input" id="fStartSol" type="number" step="0.01" min="0.01" /></div>
+          <div class="field"><label for="fBins">Jumlah bin</label><input class="input" id="fBins" type="number" min="1" max="15" /></div>
+          <div class="field"><label for="fStartSol">Modal per posisi (SOL)</label><input class="input" id="fStartSol" type="number" step="0.01" min="0.01" /></div>
         </div>
         <div class="field-row">
-          <div class="field"><label for="fDelay">Anti-Whipsaw Delay (s)</label><input class="input" id="fDelay" type="number" min="0" max="120" /></div>
-          <div class="field"><label for="fDownCut">Max Down-Flips Cut</label><input class="input" id="fDownCut" type="number" min="1" max="20" /></div>
+          <div class="field"><label for="fDelay">Jeda sebelum pindah bin (dtk)</label><input class="input" id="fDelay" type="number" min="0" max="120" /></div>
+          <div class="field"><label for="fDownCut">Maks. turun beruntun</label><input class="input" id="fDownCut" type="number" min="1" max="20" /></div>
         </div>
         <div class="field-row">
-          <div class="field"><label for="fJupSlip">Close Jupiter Slip (%)</label><input class="input" id="fJupSlip" type="number" step="0.5" /></div>
-          <div class="field"><label for="fPrio">Priority Fee (SOL)</label><input class="input" id="fPrio" type="number" step="0.00001" /></div>
+          <div class="field"><label for="fJupSlip">Slippage saat tutup (%)</label><input class="input" id="fJupSlip" type="number" step="0.5" /></div>
+          <div class="field"><label for="fPrio">Priority fee (SOL)</label><input class="input" id="fPrio" type="number" step="0.00001" /></div>
         </div>
-        <label class="check-lbl"><input type="checkbox" id="recordTape" /> Record local snapshots and markouts (online scans only)</label>
-        <label class="check-lbl"><input type="checkbox" id="crowdEnabled" /> Close on target bin share collapse</label>
-        <div class="field"><label for="crowdDrop">Relative share drop (%)</label><input class="input" id="crowdDrop" type="number" min="1" max="100" required /></div>
-        <label class="check-lbl"><input type="checkbox" id="fAutoEnabled" /> Enable Auto-Spawn (1 coin = 1 task, 24h cooldown)</label>
-        <label class="check-lbl"><input type="checkbox" id="fSellOnClose" /> Sell leftover tokens to SOL on Close (Jupiter)</label>
+        <label class="check-lbl"><input type="checkbox" id="recordTape" /> Rekam data pasar di Mac ini</label>
+        <label class="check-lbl"><input type="checkbox" id="crowdEnabled" /> Tutup kalau porsi bin lu anjlok</label>
+        <div class="field"><label for="crowdDrop">Batas turun porsi (%)</label><input class="input" id="crowdDrop" type="number" min="1" max="100" required /></div>
+        <label class="check-lbl"><input type="checkbox" id="fAutoEnabled" /> Buka posisi otomatis (1 koin 1 posisi, jeda 24 jam)</label>
+        <label class="check-lbl"><input type="checkbox" id="fSellOnClose" /> Jual sisa token ke SOL saat tutup (Jupiter)</label>
       </div>
       <div class="modal-foot">
-        <button type="button" class="btn btn-danger" id="btnResetSettings">Reset Defaults</button>
-        <button type="submit" class="btn btn-primary">Save Settings</button>
+        <button type="button" class="btn btn-danger" id="btnResetSettings">Balik ke awal</button>
+        <button type="submit" class="btn btn-primary">Simpan</button>
       </div>
     </form>
   </dialog>
@@ -311,24 +310,24 @@
   <!-- STRATEGY LOCK -->
   <dialog class="modal" id="lockModal" aria-labelledby="lockTitle">
     <form id="lockForm">
-      <div class="modal-head"><h2 id="lockTitle">Lock strategy</h2></div>
+      <div class="modal-head"><h2 id="lockTitle">Kunci strategi</h2></div>
       <div class="modal-body">
         <ul class="rs" id="lockFacts"></ul>
-        <p>Locking saves these exact settings and prefills new task forms. It does not turn on live trading or send a transaction.</p>
+        <p>Pengaturan ini disimpan persis dan dipakai di form posisi baru. Live trading tetap mati dan nggak ada transaksi yang dikirim.</p>
         <div class="field" id="lockOverride">
-          <label for="lockReason">This preset is not confirmed. Why lock it anyway? (kept in the lock record)</label>
+          <label for="lockReason">Preset ini belum terbukti. Kenapa tetap mau dikunci? (dicatat)</label>
           <input class="input" id="lockReason" minlength="10" maxlength="500" autocomplete="off" />
         </div>
-        <label class="check-lbl"><input type="checkbox" id="lockConfirm" required /> I reviewed the scorecard and want to lock it</label>
+        <label class="check-lbl"><input type="checkbox" id="lockConfirm" required /> Gue sudah cek hasilnya dan mau kunci</label>
       </div>
       <div class="modal-foot">
-        <button type="button" class="btn" id="lockCancel">Cancel</button>
-        <button type="submit" class="btn btn-primary" id="lockSubmit">Lock strategy</button>
+        <button type="button" class="btn" id="lockCancel">Batal</button>
+        <button type="submit" class="btn btn-primary" id="lockSubmit">Kunci strategi</button>
       </div>
     </form>
   </dialog>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script type="module" src="/app.js?v=13"></script>
+  <script type="module" src="/app.js?v=14"></script>
 </body>
 </html>

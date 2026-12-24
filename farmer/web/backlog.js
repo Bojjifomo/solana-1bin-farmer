@@ -1,5 +1,5 @@
 // Backlog view: today's notes, errors, slow steps and activity, plus the live rehearsal and the report.
-import { esc } from "./depth.js?v=2";
+import { esc } from "./depth.js?v=3";
 
 const $ = sel => document.querySelector(sel);
 let api, notify, refresh, currentView, last;
@@ -7,7 +7,7 @@ let queued = [];
 
 const clock = ts => new Date(ts * 1000).toLocaleTimeString([], { hour12: false });
 const secs = ms => (ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`);
-const STATUS = { ok: ["badge-OPEN", "OK"], warn: ["badge-CAREFUL", "CHECK"], fail: ["badge-WAIT", "FAILED"], skip: ["badge-SKIP", "SKIPPED"] };
+const STATUS = { ok: ["badge-OPEN", "OK"], warn: ["badge-CAREFUL", "CEK"], fail: ["badge-WAIT", "GAGAL"], skip: ["badge-SKIP", "DILEWATI"] };
 
 /** Browser errors wait here until the server answers, so an outage is still written down. */
 export function reportClient(msg, detail = "") {
@@ -38,7 +38,7 @@ export async function loadBacklog() {
 }
 
 function table(head, rows) {
-  return `<div class="tablewrap"><table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  return `<div class="tablewrap"><table class="stack"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 export function renderBacklog(data, pools) {
@@ -49,23 +49,23 @@ export function renderBacklog(data, pools) {
   if ($("#view-backlog").hidden) return;
   const { notes, issues, findings, steps, actions, rehearsal } = last;
   $("#backlogRoot").innerHTML = `
-    <div class="arena-section"><div class="arena-title"><h2>What needs fixing</h2></div>
-      ${findings.length ? `<ul class="backlog-list">${findings.map(f => `<li>${esc(f)}</li>`).join("")}</ul>` : `<p class="muted">No slow or failing step stands out today.</p>`}
-      ${notes.length ? `<h3>Your notes</h3><ul class="backlog-list">${notes.map(n => `<li><span class="mono muted">${clock(n.ts)}</span> ${esc(n.text)}</li>`).join("")}</ul>` : ""}</div>
-    ${rehearsal ? `<div class="arena-section"><div class="arena-title"><h2>Live rehearsal · ${esc(rehearsal.symbol)}</h2>
-      <span class="muted mono">${clock(rehearsal.ts)} · ${rehearsal.size_sol} SOL · nothing was signed or sent</span></div>
-      ${table("<th>Step</th><th>Result</th><th class=\"r\">Time</th><th>Detail</th>", rehearsal.steps.map(s => `<tr><td>${esc(s.name)}</td>
+    <div class="arena-section"><div class="arena-title"><h2>Yang perlu dibenerin</h2></div>
+      ${findings.length ? `<ul class="backlog-list">${findings.map(f => `<li>${esc(f)}</li>`).join("")}</ul>` : `<p class="muted">Nggak ada yang lambat atau gagal hari ini.</p>`}
+      ${notes.length ? `<h3>Catatan lu</h3><ul class="backlog-list">${notes.map(n => `<li><span class="mono muted">${clock(n.ts)}</span> ${esc(n.text)}</li>`).join("")}</ul>` : ""}</div>
+    ${rehearsal ? `<div class="arena-section"><div class="arena-title"><h2>Gladi live · ${esc(rehearsal.symbol)}</h2>
+      <span class="muted mono">${clock(rehearsal.ts)} · ${rehearsal.size_sol} SOL · nggak ada yang ditandatangani atau dikirim</span></div>
+      ${table("<th>Langkah</th><th>Hasil</th><th class=\"r\">Waktu</th><th>Detail</th>", rehearsal.steps.map(s => `<tr><td>${esc(s.name)}</td>
         <td><span class="badge ${STATUS[s.status][0]}">${STATUS[s.status][1]}</span></td><td class="r">${secs(s.ms)}</td><td class="wrap">${esc(s.detail)}</td></tr>`).join(""))}</div>` : ""}
-    <div class="arena-section"><div class="arena-title"><h2>Errors</h2><span class="muted">${issues.length} different today</span></div>
-      ${issues.length ? table("<th>Last seen</th><th>Where</th><th class=\"r\">Times</th><th>Error</th>", issues.map(i => `<tr><td class="mono">${clock(i.last)}</td>
-        <td><span class="badge ${i.level === "error" ? "badge-WAIT" : "badge-CAREFUL"}">${i.level === "error" ? "ERROR" : "REFUSED"}</span><div class="pool-sub">${esc(i.area)}</div></td>
-        <td class="r">${i.count}</td><td class="wrap">${esc(i.msg)}<div class="pool-sub">${esc(i.detail)}</div></td></tr>`).join("")) : `<p class="muted">No errors today.</p>`}</div>
-    <div class="arena-section"><div class="arena-title"><h2>Speed</h2><span class="muted">slowest first</span></div>
-      ${table("<th>Step</th><th class=\"r\">Runs</th><th class=\"r\">Failed</th><th class=\"r\">Typical</th><th class=\"r\">Slow runs</th><th class=\"r\">Worst</th>",
+    <div class="arena-section"><div class="arena-title"><h2>Error</h2><span class="muted">${issues.length} jenis hari ini</span></div>
+      ${issues.length ? table("<th>Terakhir</th><th>Di mana</th><th class=\"r\">Berapa kali</th><th>Error</th>", issues.map(i => `<tr><td class="mono">${clock(i.last)}</td>
+        <td><span class="badge ${i.level === "error" ? "badge-WAIT" : "badge-CAREFUL"}">${i.level === "error" ? "ERROR" : "DITOLAK"}</span><div class="pool-sub">${esc(i.area)}</div></td>
+        <td class="r">${i.count}</td><td class="wrap">${esc(i.msg)}<div class="pool-sub">${esc(i.detail)}</div></td></tr>`).join("")) : `<p class="muted">Nggak ada error hari ini.</p>`}</div>
+    <div class="arena-section"><div class="arena-title"><h2>Kecepatan</h2><span class="muted">paling lambat dulu</span></div>
+      ${table("<th>Langkah</th><th class=\"r\">Jalan</th><th class=\"r\">Gagal</th><th class=\"r\">Biasanya</th><th class=\"r\">Pas lambat</th><th class=\"r\">Paling lama</th>",
     [...steps].sort((a, b) => b.p95_ms - a.p95_ms).slice(0, 15).map(s => `<tr><td class="mono">${esc(s.name)}</td><td class="r">${s.n}</td>
         <td class="r ${s.failed ? "neg" : ""}">${s.failed}</td><td class="r">${secs(s.p50_ms)}</td><td class="r">${secs(s.p95_ms)}</td><td class="r">${secs(s.max_ms)}</td></tr>`).join(""))}</div>
-    <div class="arena-section"><div class="arena-title"><h2>Activity</h2></div>
-      <ul class="backlog-list">${actions.slice(0, 60).map(a => `<li><span class="mono muted">${clock(a.ts)}</span> <strong>${esc(a.area)}</strong> ${esc(a.msg)}</li>`).join("") || "<li>Nothing yet today.</li>"}</ul></div>`;
+    <div class="arena-section"><div class="arena-title"><h2>Aktivitas</h2></div>
+      <ul class="backlog-list">${actions.slice(0, 60).map(a => `<li><span class="mono muted">${clock(a.ts)}</span> <strong>${esc(a.area)}</strong> ${esc(a.msg)}</li>`).join("") || "<li>Belum ada hari ini.</li>"}</ul></div>`;
 }
 
 function hydratePools(pools) {
@@ -99,7 +99,7 @@ export async function copyText(report, box) {
     box.setSelectionRange(0, report.length);
     copied = document.execCommand("copy");
   }
-  notify(copied ? "Report copied. Paste it into the chat with Claude." : "Select the text below and copy it.");
+  notify(copied ? "Laporan ke-copy. Paste ke chat Claude." : "Blok teks di bawah lalu copy.");
 }
 
 export function initBacklog(tools) {
@@ -122,13 +122,13 @@ export function initBacklog(tools) {
     e.preventDefault();
     const button = $("#rehearseBtn");
     button.disabled = true;
-    button.textContent = "Rehearsing…";
+    button.textContent = "Lagi gladi…";
     try {
       await api("/api/backlog/rehearse", {
         method: "POST",
         body: JSON.stringify({ pool: $("#rehearsePool").value, size_sol: Number($("#rehearseSize").value), owner: $("#rehearseOwner").value }),
       });
-      notify("Rehearsal finished. Nothing was signed or sent.");
+      notify("Gladi selesai. Nggak ada yang ditandatangani atau dikirim.");
     } catch (err) {
       notify(err.message);
     } finally {

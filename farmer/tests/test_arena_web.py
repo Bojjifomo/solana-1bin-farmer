@@ -284,6 +284,23 @@ class TestDepth(WebCase):
         _, data = self.req(f"/api/pool/{self.runtime.screener.last_rows[0]['pool']}/depth")
         self.assertEqual((data["source"], data["onchain_verified"], data["history"]), ("estimated", False, []))
 
+    def test_candles_are_priced_in_sol_cached_and_quiet_offline(self):
+        pool = self.runtime.screener.last_rows[0]
+        self.assertEqual(self.req("/api/pool/a.b/candles")[0], 400)
+        self.assertEqual(self.req(f"/api/pool/{pool['pool']}/candles")[1]["candles"], [])
+        rows = [{"timestamp": 600, "open": 4, "high": 5, "low": 2, "close": 2.5},
+                {"timestamp": 300, "open": 2, "high": 4, "low": 1, "close": 4},
+                {"timestamp": 900, "open": 0, "high": 1, "low": 0, "close": 1}, {"timestamp": 1200}]
+        with mock.patch.dict(os.environ, FARMER_OFFLINE="0"), \
+                mock.patch.object(server_module.api, "get_ohlcv", return_value=rows) as fetch, \
+                mock.patch.dict(pool, sol_is_x=True):
+            _, data = self.req(f"/api/pool/{pool['pool']}/candles")
+            self.req(f"/api/pool/{pool['pool']}/candles")
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(data["candles"], [  # Oldest first, flipped, broken bars dropped.
+            {"time": 300, "open": 0.5, "high": 1.0, "low": 0.25, "close": 0.25},
+            {"time": 600, "open": 0.25, "high": 0.5, "low": 0.2, "close": 0.4}])
+
 
 class TestArenaApi(WebCase):
     def test_arena_stays_out_of_tasks_and_is_offline_safe(self):

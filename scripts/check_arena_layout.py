@@ -18,7 +18,7 @@ from playwright.sync_api import sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from check_layout import AUDIT_JS
+from check_layout import AUDIT_JS, accessibility, go
 from farmer.core import node_bridge
 from farmer.web.server import create_server
 
@@ -106,6 +106,16 @@ def verified_depth(pool):
             "history": [{"ts": now - 60 * (12 - i), "share_pct": 9.0 - i * 0.4, "depth_sol": 5} for i in range(12)]}
 
 
+
+def price_bars(_pool):
+    now, rng, value, bars = int(time.time()) // 300 * 300, random.Random(4), 4e-6, []
+    for i in range(97):
+        close = value * (1 + rng.gauss(0, 0.02))
+        bars.append({"time": now - 300 * (96 - i), "open": value, "high": max(value, close) * 1.004, "low": min(value, close) * 0.996, "close": close})
+        value = close
+    return bars
+
+
 def check(browser, base, runtime, width, height, output):
     # 2x so the saved screenshots are readable. Layout is measured in CSS pixels either way.
     page = browser.new_page(viewport={"width": width, "height": height}, service_workers="block", device_scale_factor=2)
@@ -126,42 +136,50 @@ def check(browser, base, runtime, width, height, output):
     page.route("**/*", intercept)
 
     def audit(name):
-        issues = page.evaluate(AUDIT_JS) + page.evaluate(SVG_TEXT_JS)
+        issues = page.evaluate(AUDIT_JS) + page.evaluate(SVG_TEXT_JS) + accessibility(page)
         assert not issues, (name, issues[:8])
         assert not errors, (name, errors)
         if output:
-            page.screenshot(path=output / f"arena-{name}-{width}.png", full_page=width < 640 or name in ("scorecard", "stress", "lab", "backlog"))
+            page.screenshot(path=output / f"arena-{name}-{width}.png", full_page=width < 640 or name in ("scorecard", "stress", "lab", "backlog", "home", "study"))
+
+    def open_coin():
+        go(page, "radar")
+        page.wait_for_selector(".pool-select")
+        page.locator(".pool-select").first.click()
+        page.wait_for_selector("#depthBox .dz")
 
     page.goto(base)
-    nav = ".bottomnav" if width < 640 else ".topnav"
+    open_coin()
 
     # Offline sample depth must read as an estimate and make no wall or crowding claim.
     page.wait_for_selector("#depthBox .dz")
     text = page.inner_text("#depthBox")
-    assert "Estimated, not observed" in text and "Unverified" in text and "No history yet" in text, text
+    assert "Perkiraan, bukan data asli" in text and "Belum pasti" in text and "Belum ada riwayat" in text, text
     assert not page.locator("#depthBox .dz-wall, #depthBox .dz-air").count()
 
-    with mock.patch.object(runtime, "pool_depth", side_effect=verified_depth):
-        page.reload()
+    with mock.patch.object(runtime, "pool_depth", side_effect=verified_depth), mock.patch.object(runtime, "candles", side_effect=price_bars):
+        page.reload()  # The address keeps the coin open.
+        page.wait_for_selector(".chart-host canvas")
+        assert "dalam 8 jam" in page.inner_text("#chartSlot")
         page.wait_for_selector("#depthBox .dz-air")
         text = page.inner_text("#depthBox")
         assert page.locator(".dz-col").count() == 17
-        for expected in ("On-chain", "4.2×", "7.7%", "Air pocket at -3", "now 4.6%"):
+        for expected in ("On-chain", "4.2×", "7.7%", "Kosong di bin -3", "sekarang 4.6%"):
             assert expected in text, (expected, text)
         page.click('.sol-preset[data-val="2"]')
-        assert "you 25.0%" in page.inner_text("#depthRead")
+        assert "lu 25.0%" in page.inner_text("#depthRead")
         page.locator("#depthPick").press("ArrowRight")
         assert page.inner_text("#depthRead").startswith("Bin 0 ")
         page.locator("#depthBox").scroll_into_view_if_needed()
         audit("depth")
 
-    page.click(f'{nav} [data-view="arena"]')
+    go(page, "arena")
     page.wait_for_selector("#equity")
-    assert "PAPER ARENA" in page.inner_text("#view-arena")
+    assert "Paper Arena" in page.inner_text("#view-arena")
     rows = {r.get_attribute("data-id"): r.inner_text() for r in page.locator("#arenaRoot tr[data-id]").all()}
-    for preset, status in (("A", "Confirmed"), ("B", "Qualified"), ("C", "Rejected"), ("D", "Not enough data")):
+    for preset, status in (("A", "Terbukti"), ("B", "Lolos tahap 1"), ("C", "Gagal"), ("D", "Data kurang")):
         assert status in rows[preset], rows
-    assert "8/20 cycles" in rows["D"], rows["D"]
+    assert "8/20 siklus" in rows["D"], rows["D"]
     assert page.locator(".ac-line").count() == 4
     audit("scorecard")
     page.hover("#equity", position={"x": 200, "y": 80})
@@ -184,7 +202,7 @@ def check(browser, base, runtime, width, height, output):
     page.check("#lockConfirm")
     page.click("#lockSubmit")
     page.wait_for_selector("#unlockBtn")
-    assert "LOCKED Av1" in page.inner_text("#arenaRoot")
+    assert "TERKUNCI Av1" in page.inner_text("#arenaRoot")
     audit("locked")
 
     page.click("#view-arena details summary")
@@ -196,9 +214,10 @@ def check(browser, base, runtime, width, height, output):
     page.locator('tr[data-id="D"]', has_text="custom").wait_for(state="detached")
 
     # The lock prefills the launch form. Paper stays the default.
-    page.click(f'{nav} [data-view="radar"]')
+    go(page, "radar")
+    open_coin()
     page.wait_for_selector("#lockToggle")
-    assert "LOCKED STRATEGY AV1" in page.inner_text(".lock-row").upper()
+    assert "STRATEGI TERKUNCI AV1" in page.inner_text(".lock-row").upper()
     assert page.is_checked("#dDryRun") and page.is_disabled("#dDryRun")
     audit("launch")
     page.click('.sol-preset[data-val="0.5"]')
@@ -209,23 +228,24 @@ def check(browser, base, runtime, width, height, output):
     page.click(".act-close")
     page.wait_for_selector("#goRadarBtn")
 
-    page.click(f'{nav} [data-view="arena"]')
+    go(page, "arena")
     page.once("dialog", lambda d: d.accept())
     page.click("#unlockBtn")
     page.wait_for_selector("#unlockBtn", state="detached")
 
-    page.click(f'{nav} [data-view="lab"]')
+    go(page, "lab")
     page.wait_for_selector("#labRoot table")
     text = page.inner_text("#labRoot")
     assert page.locator("#labRoot tbody tr").count() == 12
-    for expected in ("AUTO now follows", "Swapping back costs 1.40%", "Transfer tax is unverified", "chosen in hindsight",
-                     "Max hold test", "4h max", "24h max", "No limit"):
+    for expected in ("AUTO lagi ngikut", "Swap balik kena 1.40%", "Pajak token belum pasti", "dipilih belakangan",
+                     "Tes lama hold", "Maks 4 jam", "Maks 24 jam", "Tanpa batas"):
         assert expected in text, (expected, text)
-    assert "PAPER ONLY" in page.inner_text("#view-lab")
     audit("lab")
+    go(page, "study")
     study = page.inner_text("#studyRoot")
-    for expected in ("50 coins finished. Calm coins did better (clear)", "Running now", "Suited the model", "Did not suit it",
-                     "under 7%", "1.5 SOL, one bin under the price"):
+    assert page.locator("#studyRoot .tile.won, #studyRoot .tile.lost").count() == 50
+    for expected in ("Koin tenang lebih cocok buat model ini", "Lagi dites", "Koin yang cocok", "Koin yang nggak cocok",
+                     "Di bawah 7%", "Jelas", "1.5 SOL, 1 bin di bawah harga"):
         assert expected in study, (expected, study)
     page.click("#studyToggle")  # Offline, so it must refuse and say why.
     page.locator("#toast", has_text="unavailable offline").wait_for()
@@ -234,12 +254,16 @@ def check(browser, base, runtime, width, height, output):
     page.wait_for_selector("#studyReport:visible")
     assert "Model Study report" in page.input_value("#studyReport")
     audit("study")
+    go(page, "home")
+    page.locator("#homeRoot", has_text="Koin tenang lebih cocok").wait_for()
+    audit("home")
+    go(page, "lab")
     page.click(".lab-stop")
     page.wait_for_selector(".lab-remove")
     page.click(".lab-remove")
     page.wait_for_selector("#labRoot .state-box")
     audit("lab-empty")
-    page.click(f'{nav} [data-view="arena"]')
+    go(page, "arena")
 
     # Backlog: a note, the recorded refusal, a report the operator can copy, and no executor call.
     page.click("#btnBacklog")
@@ -251,7 +275,7 @@ def check(browser, base, runtime, width, height, output):
     page.wait_for_selector("#rehearseBtn:not([disabled])")
     page.locator("#backlogRoot", has_text="/api/backlog/rehearse").wait_for()
     text = page.inner_text("#backlogRoot")
-    for expected in ("Coin Lab button did nothing", "/api/backlog/rehearse", "live scan", "Activity"):
+    for expected in ("Coin Lab button did nothing", "/api/backlog/rehearse", "live scan", "Aktivitas"):
         assert expected in text, (expected, text)
     page.click("#copyReport")
     page.wait_for_selector("#reportBox:not([hidden])")
@@ -260,7 +284,7 @@ def check(browser, base, runtime, width, height, output):
     assert page.is_hidden("#staleBar")
     errors[:] = [e for e in errors if "400" not in e]  # The browser logs the refusal itself.
     audit("backlog")
-    page.click(f'{nav} [data-view="arena"]')
+    go(page, "arena")
 
     # Offline start is refused with a visible reason. The refusal itself logs one 400.
     page.click("#arenaToggle")

@@ -1,11 +1,14 @@
-import { esc, renderDepth } from "./depth.js?v=2";
-import { initArena, renderArena } from "./arena.js?v=2";
-import { initLab, renderLab, startLab } from "./lab.js?v=2";
-import { initStudy, renderStudy } from "./study.js?v=1";
-import { initBacklog, loadBacklog, renderBacklog, reportClient } from "./backlog.js?v=2";
+import { esc, renderDepth } from "./depth.js?v=3";
+import { initArena, renderArena } from "./arena.js?v=3";
+import { initLab, renderLab, startLab } from "./lab.js?v=3";
+import { copyStudy, initStudy, renderStudy, toggleStudy } from "./study.js?v=2";
+import { initBacklog, loadBacklog, renderBacklog, reportClient } from "./backlog.js?v=3";
+import { renderHome } from "./home.js?v=1";
+import { say } from "./words.js?v=1";
+import { renderChart } from "./chart.js?v=1";
 
 const state = {
-  view: "radar",
+  view: "home",
   microColumns: false,
   mode: "asym",
   win: "1h",
@@ -26,6 +29,10 @@ const state = {
   useLock: true,
   settingsError: null,
   depth: {},
+  candles: {},
+  opened: new Set(),
+  study: null,
+  backlog: null,
   depthPick: -1,
   formDirty: false,
 };
@@ -75,19 +82,58 @@ async function apiJson(path, opts = {}) {
   return data;
 }
 
-function switchView(view) {
-  if (view !== state.view) state.previousView = state.view;
+// One menu entry can hold several views. The first one opens by default.
+const GROUPS = {
+  home: [["home", "Beranda"]],
+  radar: [["radar", "Cari koin"]],
+  farmer: [["farmer", "Terbuka"], ["journal", "Riwayat"]],
+  study: [["study", "Model Study"], ["lab", "Coin Lab"], ["arena", "Paper Arena"], ["backtest", "Backtest"]],
+};
+const VIEWS = [...Object.values(GROUPS).flat().map(v => v[0]), "backlog"];
+
+function switchView(view, { pool = null, push = true } = {}) {
+  const from = state.view;
+  if (view !== from) state.previousView = from;
   state.view = view;
+  if (pool) state.selectedPool = pool;
+  document.body.classList.toggle("detail-open", view === "radar" && Boolean(pool));
+  if (push) history.pushState(null, "", `#${view}${pool ? `/${pool}` : ""}`);
   $("#detailPane").hidden = view !== "radar";
   $(".workspace").classList.toggle("single", view !== "radar");
-  window.scrollTo(0, 0);
-  for (const b of $$(".topnav .tab")) b.setAttribute("aria-selected", String(b.dataset.view === view));
-  for (const b of $$(".bottomnav button")) b.classList.toggle("on", b.dataset.view === view);
+  if (view !== from) window.scrollTo(0, 0);
+  const group = Object.keys(GROUPS).find(g => GROUPS[g].some(v => v[0] === view));
+  for (const b of $$("[data-group]")) {
+    if (b.dataset.group === group) b.setAttribute("aria-current", "page");
+    else b.removeAttribute("aria-current");
+  }
+  $("#btnBacklog").classList.toggle("on", view === "backlog");
+  const siblings = GROUPS[group] || [];
+  $("#subnav").hidden = siblings.length < 2;
+  $("#subnav").innerHTML = siblings.map(([id, label]) => `<button type="button" data-view="${id}"${id === view ? ' aria-current="page"' : ""}>${label}</button>`).join("");
   for (const sec of $$(".left > section")) sec.hidden = sec.id !== `view-${view}`;
+  if (view === "home") showHome();
+  if (view === "radar") { renderRadar(); if (!state.loading) renderDetail(); }
   if (view === "backtest" && !state.backtest) runBacktest();
   if (view === "arena") renderArena();
-  if (view === "lab") { renderLab(); renderStudy(); }
+  if (view === "lab") renderLab();
+  if (view === "study") renderStudy();
   if (view === "backlog") renderBacklog();
+}
+
+/** The address bar keeps the view, so refresh and the phone's back gesture both work. */
+function route() {
+  const [view, pool] = location.hash.slice(1).split("/");
+  switchView(VIEWS.includes(view) ? view : "home", { pool: view === "radar" ? pool : null, push: false });
+}
+
+function showHome() {
+  renderHome({ status: state.status, study: state.study, backlog: state.backlog, tasks: state.tasks, journal: state.journal, pools: state.screener?.pools || [] }, async (action, pool) => {
+    if (action === "toggle-study") return toggleStudy();
+    if (action === "copy-study") { switchView("study"); return copyStudy(); }
+    if (action === "pool") return switchView("radar", { pool });
+    if (action === "start") return quickStartPool(state.screener.pools.find(p => p.pool === pool), 0.5);
+    return switchView(action);
+  });
 }
 
 function setMode(mode) {
@@ -111,15 +157,13 @@ function liveGateIssues(r) {
 function renderTopBar() {
   const st = state.status;
   if (!st) return;
-  $("#verTag").textContent = `v${st.version}`;
-
   const active = state.tasks.filter(t => t.status !== "CLOSED");
   const deployed = active.reduce((a, t) => a + Number(t.initial_sol || 0), 0);
   const stacked = active.reduce((a, t) => a + Number(t.liquidity_sol_eq || 0), 0);
   const fees = active.reduce((a, t) => a + Number(t.fees_earned_sol || 0), 0);
   const pnl = active.reduce((a, t) => a + Number(t.pnl_sol || 0), 0);
 
-  $("#taskCount").textContent = String(active.length);
+  for (const el of $$('[data-count="tasks"]')) { el.textContent = String(active.length); el.hidden = !active.length; }
   $("#stDeployed").textContent = deployed.toFixed(2);
   $("#stStacked").textContent = stacked.toFixed(2);
   $("#stFees").textContent = fees.toFixed(3);
@@ -129,19 +173,20 @@ function renderTopBar() {
 
   const r = st.regime || { yield: "--", activity: "--", trend: "--" };
   const rc = $("#regimeChip");
-  rc.textContent = `● ${r.yield} · ${r.trend}`;
-  rc.className = `chip ${r.trend === "Falling" ? "danger" : "live"}`;
+  const word = { Low: "rendah", Medium: "sedang", High: "tinggi", Falling: "turun", Rising: "naik", Choppy: "naik-turun" };
+  rc.textContent = `Fee pasar ${word[r.yield] || r.yield}, harga ${word[r.trend] || r.trend}`;
 
   const liveTasks = active.filter(t => !t.dry_run);
   const live = liveTasks.length > 0 || st.live_enabled;
-  $("#modeChip").textContent = live ? "LIVE" : "DRY-RUN";
+  $("#modeChip").textContent = live ? "LIVE" : "PAPER";
   $("#modeChip").className = live ? "chip danger" : "chip paper";
-  $("#walletChip").textContent = st.offline ? "Offline" : st.wallet?.configured ? "Wallet connected" : "Read only";
+  $("#walletChip").textContent = st.offline ? "Offline" : st.wallet?.configured ? "Wallet terhubung" : "Tanpa wallet";
   $("#practiceBar").classList.toggle("live", live);
   $("#modeMessage").textContent = live
-    ? `LIVE · ${liveTasks.length} open live tasks · ${st.live_enabled ? "Real funds at risk" : "Execution unavailable"}`
-    : `DRY-RUN · ${st.offline ? "Offline sample pools" : st.source === "fallback-sample" ? "Market feed unavailable · sample pools" : "Paper positions"} · 1-click start on any Asymmetrical pool`;
-  if (state.settingsError) $("#modeMessage").textContent = `Settings file problem: ${state.settingsError}. Safe defaults are active and live opens are blocked. Reset settings to continue.`;
+    ? `LIVE, uang asli. ${liveTasks.length} posisi live terbuka. ${st.live_enabled ? "" : "Eksekusi lagi nggak tersedia."}`
+    : st.offline ? "Offline. Semua koin di sini cuma contoh." : st.source === "fallback-sample" ? "Data pasar nggak kebaca, jadi yang tampil koin contoh." : "";
+  if (state.settingsError) $("#modeMessage").textContent = `File pengaturan bermasalah: ${state.settingsError}. Dipakai pengaturan aman dan posisi live diblokir. Reset pengaturan buat lanjut.`;
+  $("#practiceBar").hidden = !$("#modeMessage").textContent;
 
   // Reconciliation lockout panel
   const blocked = active.filter(t => t.status === "requires_attention");
@@ -149,13 +194,13 @@ function renderTopBar() {
   panel.hidden = !blocked.length;
   panel.innerHTML = blocked.map(t => `
     <div class="attn-item">
-      <strong>Reconciliation required · ${esc(t.symbol)} · ${esc(t.last_error)}</strong>
-      <p>Trading paused. Verify the position and every signature on-chain before releasing this lock.</p>
+      <strong>Perlu dicek · ${esc(t.symbol)} · ${esc(t.last_error)}</strong>
+      <p>Trading dihentikan dulu. Cek posisi dan semua signature di chain sebelum kunci ini dibuka.</p>
       <div class="mono">Task ${esc(t.task_id)} · Position ${esc(t.position_pubkey || "pending")} · Operation ${esc(t.operation_id)}</div>
       ${(t.reconciliation || []).map(rec => `<div class="mono">${esc(rec.leg || rec.action)} ${esc(rec.state)} ${esc(rec.sig)} ${esc(rec.position)} ${rec.feeLamports != null ? esc(rec.feeLamports) + " lamports" : ""}</div>`).join("")}
       <div class="attn-actions">
-        <button class="btn" type="button" data-reconcile="${esc(t.task_id)}" data-res="pause">Mark Reconciled (Pause)</button>
-        <button class="btn btn-danger" type="button" data-reconcile="${esc(t.task_id)}" data-res="close">Mark Reconciled (Close)</button>
+        <button class="btn" type="button" data-reconcile="${esc(t.task_id)}" data-res="pause">Sudah dicek, pause</button>
+        <button class="btn btn-danger" type="button" data-reconcile="${esc(t.task_id)}" data-res="close">Sudah dicek, tutup</button>
       </div>
     </div>`).join("");
   panel.querySelectorAll("button[data-reconcile]").forEach(btn => {
@@ -167,10 +212,10 @@ function renderTopBar() {
           method: "POST",
           body: JSON.stringify({ resolution, note: "Verified in cockpit" }),
         });
-        toast(`Task ${tid} reconciled (${resolution})`);
+        toast(`Posisi ${tid} ditandai sudah dicek`);
         await refreshAll();
       } catch (e) {
-        toast(`Reconcile error: ${e.message}`);
+        toast(`Gagal: ${e.message}`);
       }
     });
   });
@@ -199,23 +244,23 @@ function filteredPools() {
 }
 
 const microCols = [
-  ["Eff. fee", "Base + var."], ["Wall", "Air pocket"], ["Bin-0 skew", "SOL share"],
-  ["Toxicity", "Flow · route"], ["Freshness", "Confidence"], ["Net EV/h", "After costs"], ["Crowding", "Exit status"],
+  ["Fee efektif", "dasar + variabel"], ["Tembok beli", "di bawah bid"], ["Porsi SOL", "di bin aktif"],
+  ["Toxicity", "arah · rute"], ["Umur data", "keyakinan"], ["EV bersih/jam", "setelah biaya"], ["Porsi lu", "di bin"],
 ];
 
 function microCells(r) {
   const age = r.oldest_observation ? Math.max(0, Date.now() / 1000 - r.oldest_observation) : null;
   const stale = age != null && age > (state.settings?.microstructure?.max_age_sec ?? 120);
   const task = state.tasks.find(t => t.pool === r.pool && t.status !== "CLOSED");
-  const flag = (v, yes, no) => (v == null ? "Unknown" : v ? yes : no);
+  const flag = (v, yes, no) => (v == null ? "Belum tahu" : v ? yes : no);
   const cells = [
     [metric(r.effective_fee_pct, "%", 3), `${metric(r.base_fee_pct, "", 1)} + ${metric(r.variable_fee_pct, "", 3)}`],
-    [metric(r.support_wall_ratio, "×"), flag(r.air_pocket_risk, "Pocket risk", "Buffered"), r.air_pocket_risk],
-    [metric(r.bin0_sol_share_pct, "%", 1), flag(r.depletion_risk, "Depleted", "Available"), r.depletion_risk],
-    [metric(r.toxicity_score, "/100", 0), r.route_share == null ? "Unknown" : `${metric(r.flow_symmetry * 100, "%", 0)} · ${metric(r.route_share * 100, "%", 0)}`, r.toxicity_score >= 75],
-    [r.sample ? "Sample" : metric(age, "s", 0), r.sample ? "Offline" : stale ? "Stale" : r.confidence, stale],
-    [metric(r.modeled_net_ev_hr_pct, "%", 3), "Modeled", r.modeled_net_ev_hr_pct < 0],
-    [task ? metric(task.current_bin_share_pct, "%", 1) : "—", r.crowding_exit || task?.crowding_exit ? "EXIT" : task ? "Tracking" : "No task", task?.crowding_exit],
+    [metric(r.support_wall_ratio, "×"), flag(r.air_pocket_risk, "Kosong", "Ada tembok"), r.air_pocket_risk],
+    [metric(r.bin0_sol_share_pct, "%", 1), flag(r.depletion_risk, "Habis", "Ada"), r.depletion_risk],
+    [metric(r.toxicity_score, "/100", 0), r.route_share == null ? "Belum tahu" : `${metric(r.flow_symmetry * 100, "%", 0)} · ${metric(r.route_share * 100, "%", 0)}`, r.toxicity_score >= 75],
+    [r.sample ? "Contoh" : metric(age, "s", 0), r.sample ? "Offline" : stale ? "Basi" : r.confidence, stale],
+    [metric(r.modeled_net_ev_hr_pct, "%", 3), "hitungan model", r.modeled_net_ev_hr_pct < 0],
+    [task ? metric(task.current_bin_share_pct, "%", 1) : "—", r.crowding_exit || task?.crowding_exit ? "KELUAR" : task ? "Dipantau" : "Nggak ada posisi", task?.crowding_exit],
   ];
   return cells.map(([val, note, danger], i) => `<td class="r observation ${danger ? "neg" : ""}" data-label="${microCols[i][0]}">
     <strong>${esc(val)}</strong><div class="pool-sub">${esc(note)}</div></td>`).join("");
@@ -245,7 +290,7 @@ async function quickStartPool(poolObj, solAmount) {
         },
       }),
     });
-    toast(`Started 1-Bin Paper (${solAmount} SOL) on ${poolObj.symbol}/SOL`);
+    toast(`Posisi paper ${solAmount} SOL dibuka di ${poolObj.symbol}`);
     switchView("farmer");
     await refreshAll();
   } catch (err) {
@@ -260,32 +305,33 @@ function renderRadar() {
     return;
   }
   if (state.error) {
-    root.innerHTML = `<div class="state-box"><h3>Scan error</h3><p>${esc(state.error)}</p><button type="button" class="btn btn-primary" id="retryScan">Retry Scan</button></div>`;
+    root.innerHTML = `<div class="state-box"><h3>Scan gagal</h3><p>${esc(state.error)}</p><button type="button" class="btn btn-primary" id="retryScan">Coba lagi</button></div>`;
     $("#retryScan")?.addEventListener("click", runScan);
     return;
   }
 
   const rows = filteredPools();
   const w = state.win;
-  const ts = state.screener?.scanned_at ? new Date(state.screener.scanned_at * 1000).toLocaleTimeString() : "--";
-  $("#scanMeta").textContent = `${rows.length} shown · ${state.screener?.source || "idle"} · ${ts}`;
+  const ts = state.screener?.scanned_at ? new Date(state.screener.scanned_at * 1000).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }) : "--";
+  const total = state.screener?.pools?.length || 0;
+  $("#scanMeta").textContent = `${rows.length} dari ${total} koin, scan ${ts}`;
 
   if (!rows.length) {
     const title = state.mode === "asym"
-      ? "Belum ada pool Asymmetrical yang lolos filter"
+      ? "Belum ada koin yang lolos filter"
       : state.mode === "triggers"
-        ? "Belum ada Trigger A / B / C aktif"
-        : "Tidak ada pool yang cocok";
+        ? "Belum ada sinyal masuk"
+        : "Nggak ada koin yang cocok";
     const msg = state.mode === "asym"
-      ? "Hanya pool dengan Fee/BinStep ≥ 1.8×, Fee Monopoly, TVL ≥ $15k, Vol 1h ≥ $8k, dan IL Cover ≤ 25m yang ditampilkan. Tahan modal dulu atau lihat semua pool."
-      : "Tunggu momentum berikutnya atau klik ALL untuk melihat seluruh hasil scan.";
+      ? "Yang lolos cuma koin dengan fee minimal 1,8× bin step, tanpa pool lebih murah, TVL ≥ $15k, volume 1 jam ≥ $8k, dan balik modal ≤ 25 menit."
+      : "Coba lagi nanti atau lihat semua koin.";
     root.innerHTML = `
       <div class="state-box">
         <h3>${esc(title)}</h3>
         <p>${esc(msg)}</p>
         <div class="state-acts">
-          <button type="button" class="btn btn-go" id="emptyScanBtn">Scan Now</button>
-          <button type="button" class="btn" id="resetFilterBtn">Inspect ALL Pools</button>
+          <button type="button" class="btn btn-go" id="emptyScanBtn">Scan ulang</button>
+          <button type="button" class="btn" id="resetFilterBtn">Lihat semua koin</button>
         </div>
       </div>`;
     $("#emptyScanBtn")?.addEventListener("click", runScan);
@@ -298,7 +344,6 @@ function renderRadar() {
 
   const volKey = `vol_${w}_usd`;
   const feeKey = `fees_${w}_usd`;
-  const vtKey = `vol_tvl_${w}_pct`;
 
   const body = rows.map(r => {
     const sel = state.selectedPool === r.pool ? "selected" : "";
@@ -311,72 +356,72 @@ function renderRadar() {
       ? `<span class="badge badge-OPEN">${esc(r.entry_trigger.replace("_", " "))}</span>`
       : "";
     const feeSub = r.effective_fee_pct != null
-      ? `${Number(r.effective_fee_pct).toFixed(1)}% eff · +${Number(r.ev_edge_pct_per_cross).toFixed(1)}%`
-      : `${r.base_fee_pct}% · ${fmtPct(r.ev_edge_pct_per_cross, true)}`;
+      ? `sekarang ${Number(r.effective_fee_pct).toFixed(1)}%`
+      : `${fmtPct(r.ev_edge_pct_per_cross, true)} per lewat`;
 
     return `
       <tr class="${sel}" data-pool="${esc(r.pool)}">
         <td>
           <div class="pool-name">
-            <button type="button" class="btn-ghost watch-btn ${watched ? "watched" : ""}" data-pool="${esc(r.pool)}" aria-label="Toggle watchlist">${watched ? "★" : "☆"}</button>
-            <button type="button" class="pool-select">${esc(r.symbol)}/SOL</button>
+            <button type="button" class="pool-select">${esc(r.symbol)}</button>
             ${trigBadge}
+            <button type="button" class="btn-ghost watch-btn ${watched ? "watched" : ""}" data-pool="${esc(r.pool)}" aria-label="Pantau ${esc(r.symbol)}" aria-pressed="${watched}">${watched ? "★" : "☆"}</button>
           </div>
-          <div class="pool-sub">${r.bin_step_bps}b · ${r.base_fee_pct}% · MC ${fmtUsd(r.mcap_usd)}</div>
+          <div class="pool-sub">bin ${r.bin_step_bps / 100}% · fee ${r.base_fee_pct}% · MC ${fmtUsd(r.mcap_usd)}</div>
         </td>
         ${!state.microColumns ? `
+        <td>
+          <span class="badge badge-${esc(verdict)}">${esc(verdict)}</span>
+          <div class="reason-line" title="${esc((r.asym_blocks || []).map(say).join(", "))}">${esc(say(r.verdict_summary))}</div>
+        </td>
         <td class="r ${ratioCls}">
           <strong>${bestRatio.toFixed(2)}×</strong>
           <div class="pool-sub">${esc(feeSub)}</div>
         </td>
         <td class="r">
-          <strong>${fmtUsd(r.near_bin3_tvl_usd ?? r.est_active_bin_tvl_usd)}</strong>
-          <div class="pool-sub">${Number(r.your_share_pct || 0).toFixed(1)}% · TVL ${fmtUsd(r.tvl_usd)}</div>
+          <strong class="${ilCls}">${minutes(r.il_breakeven_min)}</strong>
+          <div class="pool-sub">fee ${Number(r.est_yield_1h_pct).toFixed(1)}%/jam</div>
         </td>
         <td class="r">
           <strong>${fmtUsd(r[volKey])}</strong>
-          <div class="pool-sub">${fmtUsd(r[feeKey])} · ${Number(r[vtKey] || 0).toFixed(0)}% V/T</div>
+          <div class="pool-sub">fee ${fmtUsd(r[feeKey])}</div>
         </td>
         <td class="r">
-          <strong class="${ilCls}">${Number(r.il_breakeven_min || 999).toFixed(1)}m ${esc(r.il_breakeven_grade || "")}</strong>
-          <div class="pool-sub">${Number(r.est_yield_1h_pct).toFixed(1)}%/h</div>
-        </td>
-        <td>
-          <span class="badge badge-${esc(verdict)}">${esc(verdict)}</span>
-          <div class="reason-line" title="${esc(r.verdict_summary || "")}">${esc(r.verdict_summary || "")}</div>
+          <strong>${fmtUsd(r.near_bin3_tvl_usd ?? r.est_active_bin_tvl_usd)}</strong>
+          <div class="pool-sub">porsi lu ${Number(r.your_share_pct || 0).toFixed(1)}%</div>
         </td>
         <td class="r">
-          <button type="button" class="btn btn-go quick-farm-btn" data-pool="${esc(r.pool)}" data-sol="0.5">Zap 0.5</button>
+          <button type="button" class="btn btn-go quick-farm-btn" data-pool="${esc(r.pool)}" data-sol="0.5">Coba 0.5</button>
         </td>
         ` : microCells(r)}
       </tr>`;
   }).join("");
 
   root.innerHTML = `
-    <table>
+    <div class="tablewrap"><table class="stack">
       <thead>
         <tr>
-          <th>Pool<small>bin step · fee · mcap</small></th>
+          <th>Koin</th>
           ${!state.microColumns ? `
-          <th class="r">Edge<small>ratio · net/cross</small></th>
-          <th class="r">Near ±3 TVL<small>share · pool TVL</small></th>
-          <th class="r">Vol ${w.toUpperCase()}<small>fees · vol/TVL</small></th>
-          <th class="r">IL Cover<small>est. yield / 1h</small></th>
-          <th>Entry Check<small>verdict · reason</small></th>
-          <th class="r">Zap<small>paper</small></th>` :
+          <th>Cek masuk</th>
+          <th class="r">Fee ÷ bin<small>≥ 1,8× bagus</small></th>
+          <th class="r">Balik modal<small>fee nutup turun 1 bin</small></th>
+          <th class="r">Volume ${w}</th>
+          <th class="r">Likuiditas dekat<small>± 3 bin</small></th>
+          <th class="r">Paper</th>` :
           microCols.map(([name, note]) => `<th class="r">${name}<small>${note}</small></th>`).join("")}
         </tr>
       </thead>
       <tbody>${body}</tbody>
-    </table>`;
+    </table></div>
+    ${rows.length < total && state.mode !== "all" ? `<p class="hidden-note">${total - rows.length} koin lain disembunyikan filter. <button type="button" class="link" id="showAll">Lihat semua</button></p>` : ""}`;
+  $("#showAll")?.addEventListener("click", () => setMode("all"));
 
   for (const tr of root.querySelectorAll("tbody tr")) {
     tr.addEventListener("click", e => {
       if (e.target.closest(".watch-btn") || e.target.closest(".quick-farm-btn")) return;
-      state.selectedPool = tr.dataset.pool;
-      renderRadar();
-      renderDetail();
-      if (matchMedia("(max-width:1080px)").matches) $("#detailPane").scrollIntoView({ behavior: "smooth" });
+      switchView("radar", { pool: tr.dataset.pool });
+      $("#detailPane").scrollTop = 0;
     });
   }
   for (const wb of root.querySelectorAll(".watch-btn")) {
@@ -398,6 +443,29 @@ function renderRadar() {
 }
 
 const DEPTH_REFRESH_MS = 30000;
+const minutes = v => (!(v > 0) || v >= 999 ? "—" : v >= 90 ? `${(v / 60).toFixed(1)} jam` : `${v.toFixed(0)} mnt`);
+
+function chartPane(poolObj) {
+  const slot = $("#chartSlot");
+  if (!slot) return;
+  const task = state.tasks.find(t => t.pool === poolObj.pool && t.status !== "CLOSED");
+  const bins = Number($("#dBins")?.value) || 1;
+  const offset = task ? (task.lower_bin_id + task.upper_bin_id) / 2 - task.active_bin_id : -(bins + 1) / 2;
+  renderChart(slot, { pool: poolObj.pool, entry: state.candles[poolObj.pool], step: poolObj.bin_step_bps / 10000, offset, title: task ? "posisi lu" : "rencana" });
+}
+
+async function loadCandles(poolObj) {
+  const entry = (state.candles[poolObj.pool] ??= {});
+  if (state.view !== "radar" || Date.now() - (entry.at || 0) < 60000) return;
+  entry.at = Date.now();
+  try {
+    entry.candles = (await apiJson(`/api/pool/${encodeURIComponent(poolObj.pool)}/candles`)).candles;
+    entry.error = null;
+  } catch (e) {
+    entry.error = e.message;
+  }
+  if (state.selectedPool === poolObj.pool) chartPane(poolObj);
+}
 
 function depthPane(pool) {
   const box = $("#depthBox");
@@ -434,7 +502,7 @@ function renderDetail() {
   const allPools = state.screener?.pools || [];
   const poolObj = allPools.find(p => p.pool === state.selectedPool) || visible[0] || allPools[0];
   if (!poolObj) {
-    pane.innerHTML = `<div class="state-box"><h3>No pool selected</h3><p>Run a scan to inspect asymmetrical 1-bin setups.</p></div>`;
+    pane.innerHTML = `<div class="state-box"><h3>Belum ada koin</h3><p>Scan dulu buat lihat koin.</p></div>`;
     return;
   }
   state.selectedPool = poolObj.pool;
@@ -457,13 +525,14 @@ function renderDetail() {
   const checklist = poolObj.checklist || [];
 
   pane.innerHTML = `
+    <button type="button" class="btn detail-back" id="detailBack">← Kembali ke daftar</button>
     <div class="dh">
       <div class="dh-title">
-        <button type="button" class="btn-ghost ${watched ? "watched" : ""}" id="detailWatchBtn" aria-label="Toggle watchlist">${watched ? "★" : "☆"}</button>
-        <h2>${esc(poolObj.symbol)}/SOL</h2>
+        <button type="button" class="btn-ghost ${watched ? "watched" : ""}" id="detailWatchBtn" aria-label="Pantau ${esc(poolObj.symbol)}" aria-pressed="${watched}">${watched ? "★" : "☆"}</button>
+        <h2>${esc(poolObj.symbol)}</h2>
         <span class="badge badge-${esc(verdict)}">${esc(verdict)}</span>
       </div>
-      <button type="button" class="ext-link mono" id="copyPoolBtn" title="Copy pool address">${esc(shortAddr)}</button>
+      <button type="button" class="ext-link mono" id="copyPoolBtn" title="Copy alamat pool">${esc(shortAddr)}</button>
     </div>
 
     <div class="dh-links">
@@ -473,63 +542,65 @@ function renderDetail() {
     </div>
 
     <div class="dstats">
-      <div><span>Fee / Step</span><b class="${bestRatio >= 2.0 ? "pos" : ""}">${bestRatio.toFixed(2)}×</b></div>
-      <div><span>IL Cover</span><b class="${ilCls}">${Number(poolObj.il_breakeven_min || 999).toFixed(1)}m</b></div>
-      <div><span>Yield 1h</span><b class="pos">${Number(poolObj.est_yield_1h_pct).toFixed(1)}%</b></div>
-      <div><span>Near ±3</span><b>${fmtUsd(poolObj.near_bin3_tvl_usd)}</b></div>
+      <div><span>Fee ÷ bin</span><b class="${bestRatio >= 2.0 ? "pos" : ""}">${bestRatio.toFixed(2)}×</b></div>
+      <div><span>Balik modal</span><b class="${ilCls}">${minutes(poolObj.il_breakeven_min)}</b></div>
+      <div><span>Fee per jam</span><b class="pos">${Number(poolObj.est_yield_1h_pct).toFixed(1)}%</b></div>
+      <div><span>± 3 bin</span><b>${fmtUsd(poolObj.near_bin3_tvl_usd)}</b></div>
     </div>
+
+    <div class="chart-box" id="chartSlot"></div>
 
     <div class="vbox ${esc(verdict)}">
       <div class="vbox-head">
         <span class="lv">${esc(verdict)}</span>
-        <span class="vbox-sub">${esc(poolObj.verdict_summary || "")}</span>
+        <span class="vbox-sub">${esc(say(poolObj.verdict_summary))}</span>
       </div>
       <ul class="rs">
-        ${checklist.map(c => `<li class="${esc(c.kind)}">${esc(c.text)}</li>`).join("")}
+        ${checklist.map(c => `<li class="${esc(c.kind)}">${esc(say(c.text))}</li>`).join("")}
       </ul>
     </div>
 
-    ${liveIssues.length ? `<div class="refusal"><b>Live mode locked · Paper ready</b><div>${esc(liveIssues.slice(0, 3).join(" · "))}</div></div>` : ""}
+    ${liveIssues.length ? `<div class="refusal"><b>Cuma bisa paper</b><div>${esc(liveIssues.slice(0, 3).map(say).join(", "))}</div></div>` : ""}
 
     <form class="launch-box" id="launchForm">
-      <h3>Quick Start 1-Bin Farmer</h3>
+      <h3>Buka posisi</h3>
       ${state.arena?.strategy?.current ? `<div class="lock-row">
-        <span class="badge ${lock ? "badge-OPEN" : "badge-SKIP"}">${lock ? "LOCKED STRATEGY" : "LOCK NOT USED"} ${esc(state.arena.strategy.current.strategy_id)}</span>
-        <button type="button" class="btn" id="lockToggle">${lock ? "Use my defaults" : "Use locked"}</button>
-        ${lock ? `<span class="muted">Tested at ${lock.params.start_sol} SOL · ${lock.params.bins} bin. Other values start an untagged task.</span>` : ""}</div>` : ""}
-      ${lockBlocks.length ? `<div class="refusal"><b>Outside the locked entry rules</b>${esc(lockBlocks.join(" · "))}</div>` : ""}
-      <div class="preset-row" role="group" aria-label="SOL size presets">
+        <span class="badge ${lock ? "badge-OPEN" : "badge-SKIP"}">${lock ? "STRATEGI TERKUNCI" : "KUNCI NGGAK DIPAKAI"} ${esc(state.arena.strategy.current.strategy_id)}</span>
+        <button type="button" class="btn" id="lockToggle">${lock ? "Pakai setelan gue" : "Pakai yang terkunci"}</button>
+        ${lock ? `<span class="muted">Dites di ${lock.params.start_sol} SOL, ${lock.params.bins} bin. Angka lain nggak dihitung sebagai strategi ini.</span>` : ""}</div>` : ""}
+      ${lockBlocks.length ? `<div class="refusal"><b>Di luar aturan strategi terkunci</b>${esc(lockBlocks.join(" · "))}</div>` : ""}
+      <div class="preset-row" role="group" aria-label="Modal">
         ${[0.25, 0.5, 1, 2].map(v => `<button type="button" class="pill-btn sol-preset ${Number(startSol) === v ? "on" : ""}" data-val="${v}">${v} SOL</button>`).join("")}
       </div>
-      <div class="preset-bins" role="group" aria-label="Bin width presets">
-        ${[1, 2, 3].map(b => `<button type="button" class="pill-btn bin-preset ${Number(bins) === b ? "on" : ""}" data-val="${b}">${b} Bin${b > 1 ? "s" : ""}</button>`).join("")}
+      <div class="preset-bins" role="group" aria-label="Jumlah bin">
+        ${[1, 2, 3].map(b => `<button type="button" class="pill-btn bin-preset ${Number(bins) === b ? "on" : ""}" data-val="${b}">${b} bin</button>`).join("")}
       </div>
       <div class="plan-preview" id="planPreview">
-        BID SOL under price: -${rangePct}% · Zero-swap ping-pong · Rent ~0.042 SOL
+        ${planText(rangePct)}
       </div>
       <label class="check-lbl">
         <input type="checkbox" id="dDryRun" checked ${canLive ? "" : "disabled"} />
-        Dry-Run / Paper Mode ${canLive ? "(uncheck for LIVE)" : "(Live locked until verified)"}
+        Paper (simulasi)${canLive ? ", matikan buat LIVE" : ""}
       </label>
-      <button id="launch" type="submit" class="btn btn-primary btn-block">Start paper task · ${startSol} SOL</button>
-      <button type="button" class="btn btn-block" id="labFromRadar">Find the best bin in Coin Lab</button>
+      <button id="launch" type="submit" class="btn btn-primary btn-block">Coba di paper, ${startSol} SOL</button>
+      <button type="button" class="btn btn-block" id="labFromRadar">Cari bin terbaik di Coin Lab</button>
 
       <details class="adv-box">
-        <summary>Custom Size &amp; Exit Guardrails <span class="mono muted">TP ${base.take_profit_pct ?? "off"}% · SL ${base.stop_loss_pct ?? "off"}%</span></summary>
+        <summary>Atur modal dan batas keluar <span class="mono muted">TP ${base.take_profit_pct ?? "–"}% · SL ${base.stop_loss_pct ?? "–"}%</span></summary>
         <div class="field-row">
-          <div class="field"><label for="dSol">Custom SOL</label><input class="input" id="dSol" type="number" step="0.01" min="0.01" value="${startSol}" required /></div>
-          <div class="field"><label for="dBins">Custom Bins (1-15)</label><input class="input" id="dBins" type="number" min="1" max="15" value="${bins}" required /></div>
+          <div class="field"><label for="dSol">Modal (SOL)</label><input class="input" id="dSol" type="number" step="0.01" min="0.01" value="${startSol}" required /></div>
+          <div class="field"><label for="dBins">Jumlah bin (1-15)</label><input class="input" id="dBins" type="number" min="1" max="15" value="${bins}" required /></div>
         </div>
         <div class="field-row">
-          <div class="field"><label for="dTp">Take Profit (%)</label><input class="input" id="dTp" type="number" step="any" value="${base.take_profit_pct ?? ""}" /></div>
-          <div class="field"><label for="dSl">Stop Loss (%)</label><input class="input" id="dSl" type="number" step="any" value="${base.stop_loss_pct ?? ""}" /></div>
+          <div class="field"><label for="dTp">Take profit (%)</label><input class="input" id="dTp" type="number" step="any" value="${base.take_profit_pct ?? ""}" /></div>
+          <div class="field"><label for="dSl">Stop loss (%)</label><input class="input" id="dSl" type="number" step="any" value="${base.stop_loss_pct ?? ""}" /></div>
         </div>
         <div class="field-row">
-          <div class="field"><label for="dTslTrig">TSL Trigger (%)</label><input class="input" id="dTslTrig" type="number" step="any" value="${base.trailing_stop_trigger_pct ?? ""}" /></div>
-          <div class="field"><label for="dTslDrop">TSL Drop (%)</label><input class="input" id="dTslDrop" type="number" step="any" value="${base.trailing_stop_drop_pct ?? ""}" /></div>
+          <div class="field"><label for="dTslTrig">Trailing mulai (%)</label><input class="input" id="dTslTrig" type="number" step="any" value="${base.trailing_stop_trigger_pct ?? ""}" /></div>
+          <div class="field"><label for="dTslDrop">Trailing turun (%)</label><input class="input" id="dTslDrop" type="number" step="any" value="${base.trailing_stop_drop_pct ?? ""}" /></div>
         </div>
         <div class="field">
-          <label for="dDelay">Anti-Whipsaw Delay (sec)</label>
+          <label for="dDelay">Jeda sebelum pindah bin (dtk)</label>
           <input class="input" id="dDelay" type="number" min="0" max="600" value="${base.rebalance_delay_sec}" />
         </div>
       </details>
@@ -538,18 +609,26 @@ function renderDetail() {
     <div class="depth-box" id="depthBox"></div>
 
     <details class="adv-box">
-      <summary>Microstructure Telemetry <span class="mono muted">${esc(poolObj.confidence || "est")}</span></summary>
+      <summary>Data mikro <span class="mono muted">${esc(poolObj.confidence || "estimasi")}</span></summary>
       <div class="micro-grid">
-        <div><div class="kv-k">Eff. Fee</div><div class="kv-v">${metric(poolObj.effective_fee_pct, "%", 3)}</div></div>
-        <div><div class="kv-k">Support Wall</div><div class="kv-v">${metric(poolObj.support_wall_ratio, "×")}</div></div>
-        <div><div class="kv-k">Bin-0 SOL Skew</div><div class="kv-v">${metric(poolObj.bin0_sol_share_pct, "%", 1)}</div></div>
+        <div><div class="kv-k">Fee efektif</div><div class="kv-v">${metric(poolObj.effective_fee_pct, "%", 3)}</div></div>
+        <div><div class="kv-k">Tembok beli</div><div class="kv-v">${metric(poolObj.support_wall_ratio, "×")}</div></div>
+        <div><div class="kv-k">Porsi SOL bin aktif</div><div class="kv-v">${metric(poolObj.bin0_sol_share_pct, "%", 1)}</div></div>
         <div><div class="kv-k">Toxicity</div><div class="kv-v">${metric(poolObj.toxicity_score, "/100", 0)}</div></div>
-        <div><div class="kv-k">Min Viable SOL</div><div class="kv-v">${metric(poolObj.min_viable_sol, "", 4)}</div></div>
-        <div><div class="kv-k">Modeled Net EV/h</div><div class="kv-v">${metric(poolObj.modeled_net_ev_hr_pct, "%", 3)}</div></div>
+        <div><div class="kv-k">Modal minimal (SOL)</div><div class="kv-v">${metric(poolObj.min_viable_sol, "", 4)}</div></div>
+        <div><div class="kv-k">EV bersih per jam</div><div class="kv-v">${metric(poolObj.modeled_net_ev_hr_pct, "%", 3)}</div></div>
       </div>
     </details>`;
 
   state.formDirty = false;
+  // The pane is rebuilt every refresh, so open sections are put back.
+  pane.querySelectorAll("details").forEach((d, i) => {
+    d.open = state.opened.has(i);
+    d.addEventListener("toggle", () => (d.open ? state.opened.add(i) : state.opened.delete(i)));
+  });
+  $("#detailBack").addEventListener("click", () => switchView("radar"));
+  chartPane(poolObj);
+  loadCandles(poolObj);
   depthPane(poolObj.pool);
   loadDepth(poolObj.pool);
   for (const f of pane.querySelectorAll("#launchForm .input")) f.addEventListener("input", () => { state.formDirty = true; });
@@ -572,7 +651,7 @@ function renderDetail() {
   });
 
   $("#copyPoolBtn")?.addEventListener("click", async () => {
-    try { await navigator.clipboard.writeText(poolObj.pool); toast("Pool address copied"); }
+    try { await navigator.clipboard.writeText(poolObj.pool); toast("Alamat pool ke-copy"); }
     catch { toast(poolObj.pool); }
   });
 
@@ -580,7 +659,7 @@ function renderDetail() {
     const paper = $("#dDryRun").checked;
     const s = $("#dSol").value || "0.5";
     $("#launch").className = "btn btn-block " + (paper ? "btn-primary" : "btn-danger");
-    $("#launch").textContent = paper ? `Start paper task · ${s} SOL` : `Start LIVE task · ${s} SOL`;
+    $("#launch").textContent = paper ? `Coba di paper, ${s} SOL` : `Buka LIVE, ${s} SOL asli`;
   };
 
   for (const b of pane.querySelectorAll(".sol-preset")) {
@@ -598,8 +677,9 @@ function renderDetail() {
       $("#dBins").value = String(state.draftBins);
       for (const x of pane.querySelectorAll(".bin-preset")) x.classList.toggle("on", x === b);
       const rp = (((1 + poolObj.bin_step_bps / 10000) ** state.draftBins - 1) * 100).toFixed(2);
-      $("#planPreview").textContent = `BID SOL under price: -${rp}% · Zero-swap ping-pong · Rent ~0.042 SOL`;
+      $("#planPreview").textContent = planText(rp);
       depthPane(poolObj.pool);
+      chartPane(poolObj);
     });
   }
   $("#dSol")?.addEventListener("input", () => {
@@ -610,7 +690,7 @@ function renderDetail() {
   $("#dBins")?.addEventListener("input", () => {
     state.draftBins = Math.max(1, Math.min(15, Number($("#dBins").value || 1)));
     const rp = (((1 + poolObj.bin_step_bps / 10000) ** state.draftBins - 1) * 100).toFixed(2);
-    $("#planPreview").textContent = `BID SOL under price: -${rp}% · Zero-swap ping-pong · Rent ~0.042 SOL`;
+    $("#planPreview").textContent = planText(rp);
   });
   $("#dDryRun")?.addEventListener("change", syncLaunchBtn);
 
@@ -650,7 +730,7 @@ function renderDetail() {
         }),
       });
       state.formDirty = false;
-      toast(`Started 1-Bin Farmer on ${poolObj.symbol}/SOL`);
+      toast(`Posisi dibuka di ${poolObj.symbol}`);
       switchView("farmer");
       await refreshAll();
     } catch (err) {
@@ -658,6 +738,8 @@ function renderDetail() {
     }
   });
 }
+
+const planText = drop => `SOL ditaruh sampai ${drop}% di bawah harga, tanpa swap. Rent sekitar 0.042 SOL, balik waktu ditutup.`;
 
 function renderBinViz(task) {
   const bars = [];
@@ -679,7 +761,7 @@ function renderFarmer() {
   const rows = state.tasks.filter(t => showClosed || t.status !== "CLOSED");
 
   if (!rows.length) {
-    root.innerHTML = `<div class="state-box"><h3>No active 1-bin tasks</h3><p>Click 0.5 SOL or 1 SOL on any pool in Asymmetrical Radar to start farming.</p><button type="button" class="btn btn-primary" id="goRadarBtn">Open Radar</button></div>`;
+    root.innerHTML = `<div class="state-box"><h3>Belum ada posisi</h3><p>Pilih koin dulu, terus coba di paper.</p><button type="button" class="btn btn-primary" id="goRadarBtn">Cari koin</button></div>`;
     $("#goRadarBtn")?.addEventListener("click", () => switchView("radar"));
     return;
   }
@@ -689,8 +771,8 @@ function renderFarmer() {
     const actionable = !closed && t.status !== "requires_attention";
     const running = t.status === "RUNNING";
     const sideBadge = t.side === "BID_SOL"
-      ? `<span class="badge badge-bid">${t.bins} bin · SOL ↓</span>`
-      : `<span class="badge badge-ask">${t.bins} bin · TOK ↑</span>`;
+      ? `<span class="badge badge-bid">SOL di bawah harga</span>`
+      : `<span class="badge badge-ask">Token di atas harga</span>`;
     const pnlCls = t.pnl_sol > 0 ? "pos" : t.pnl_sol < 0 ? "neg" : "";
     const tokCls = t.token_delta_pct >= 0 ? "pos" : "neg";
     const lastEv = (t.events || [])[0];
@@ -698,33 +780,33 @@ function renderFarmer() {
       <article class="task-row">
         <div class="task-head">
           <div class="task-title">
-            <strong>#${esc(t.task_id)} ${esc(t.symbol)}/SOL</strong>
-            <span class="badge ${running ? "badge-bid" : closed ? "badge-SKIP" : "badge-ask"}">${esc(t.status)}</span>
+            <strong>${esc(t.symbol)}</strong>
+            ${running ? "" : `<span class="badge ${closed ? "badge-SKIP" : "badge-ask"}">${esc({ CLOSED: "DITUTUP", PAUSED: "DIPAUSE", requires_attention: "PERLU DICEK" }[t.status] || t.status)}</span>`}
             ${sideBadge}
-            <span class="badge ${t.dry_run ? "badge-info" : "badge-danger"}">${t.dry_run ? "PAPER" : "LIVE REAL SOL"}</span>
-            ${t.in_flight ? '<span class="badge badge-CAREFUL">TX IN FLIGHT</span>' : ""}
+            <span class="badge ${t.dry_run ? "badge-info" : "badge-danger"}">${t.dry_run ? "PAPER" : "LIVE, SOL ASLI"}</span>
+            ${t.in_flight ? '<span class="badge badge-CAREFUL">TX DIPROSES</span>' : ""}
             ${t.strategy_id ? `<span class="badge badge-OPEN">${esc(t.strategy_id)}</span>` : ""}
-            ${t.simulated ? '<span class="badge badge-SKIP">SIMULATED</span>' : ""}
-            <span class="muted mono">${t.bin_step_bps}bps/${t.base_fee_pct}% (${t.range_pct}%)</span>
+            ${t.simulated ? '<span class="badge badge-SKIP">SIMULASI</span>' : ""}
+            <span class="muted mono">${t.bins} bin × ${t.bin_step_bps / 100}% · fee ${t.base_fee_pct}% · #${esc(t.task_id)}</span>
           </div>
           <div class="task-actions">
-            ${running && t.dry_run ? `<button type="button" class="btn btn-go act-sim" data-id="${esc(t.task_id)}">Sim Ping-Pong</button>` : ""}
+            ${running && t.dry_run ? `<button type="button" class="btn btn-go act-sim" data-id="${esc(t.task_id)}">Simulasi 1 putaran</button>` : ""}
             ${actionable ? `<button type="button" class="btn act-topup" data-id="${esc(t.task_id)}">+ SOL</button>` : ""}
-            ${actionable ? `<button type="button" class="btn act-toggle" data-id="${esc(t.task_id)}" data-run="${running}">${running ? "Pause" : "Resume"}</button>` : ""}
-            ${actionable ? `<button type="button" class="btn btn-danger act-close" data-id="${esc(t.task_id)}">Close</button>` : ""}
+            ${actionable ? `<button type="button" class="btn act-toggle" data-id="${esc(t.task_id)}" data-run="${running}">${running ? "Pause" : "Lanjut"}</button>` : ""}
+            ${actionable ? `<button type="button" class="btn btn-danger act-close" data-id="${esc(t.task_id)}" data-live="${!t.dry_run}">Tutup</button>` : ""}
           </div>
         </div>
-        ${t.crowding_exit ? '<strong class="warn">Crowding exit triggered</strong>' : ""}
+        ${t.crowding_exit ? '<strong class="warn">Keluar karena bin kerebut</strong>' : ""}
         ${renderBinViz(t)}
-        <div class="muted mono">Bin share ${metric(t.initial_bin_share_pct, "%")} → ${metric(t.current_bin_share_pct, "%")} · Rent locked ${metric(t.rent_locked_sol, " SOL", 5)}</div>
+        <div class="muted mono">Porsi bin ${metric(t.initial_bin_share_pct, "%")} → ${metric(t.current_bin_share_pct, "%")} · Rent ketahan ${metric(t.rent_locked_sol, " SOL", 5)}</div>
         <div class="task-grid">
-          <div><div class="kv-k">Net PnL</div><div class="metric-val ${pnlCls}">${fmtSol(t.pnl_sol, true)} SOL (${fmtPct(t.pnl_pct, true)})</div></div>
-          <div><div class="kv-k">Stacked Liq</div><div class="metric-val">${Number(t.liquidity_sol_eq).toFixed(4)} <span class="muted">/ ${Number(t.initial_sol).toFixed(3)}</span></div></div>
-          <div><div class="kv-k">Fees Stacked</div><div class="metric-val pos">${Number(t.fees_earned_sol).toFixed(4)} SOL</div></div>
-          <div><div class="kv-k">Token Δ · Flips</div><div class="metric-val"><span class="${tokCls}">${fmtPct(t.token_delta_pct, true)}</span> · ${t.rebalance_count}x</div></div>
+          <div><div class="kv-k">Untung/rugi bersih</div><div class="metric-val ${pnlCls}">${fmtSol(t.pnl_sol, true)} SOL (${fmtPct(t.pnl_pct, true)})</div></div>
+          <div><div class="kv-k">Nilai sekarang</div><div class="metric-val">${Number(t.liquidity_sol_eq).toFixed(4)} <span class="muted">/ ${Number(t.initial_sol).toFixed(3)}</span></div></div>
+          <div><div class="kv-k">Fee terkumpul</div><div class="metric-val pos">${Number(t.fees_earned_sol).toFixed(4)} SOL</div></div>
+          <div><div class="kv-k">Harga token · pindah bin</div><div class="metric-val"><span class="${tokCls}">${fmtPct(t.token_delta_pct, true)}</span> · ${t.rebalance_count}×</div></div>
         </div>
         <div class="task-foot">
-          <span class="mono">TP ${t.take_profit_pct ?? "--"}% · SL ${t.stop_loss_pct ?? "--"}% · TSL ${t.trailing_stop_drop_pct ?? "--"}%@${t.trailing_stop_trigger_pct ?? "--"}% · Gas ${Number(t.tx_costs_sol).toFixed(5)}</span>
+          <span class="mono">TP ${t.take_profit_pct ?? "--"}% · SL ${t.stop_loss_pct ?? "--"}% · Trailing ${t.trailing_stop_drop_pct ?? "--"}% dari ${t.trailing_stop_trigger_pct ?? "--"}% · Biaya tx ${Number(t.tx_costs_sol).toFixed(5)}</span>
           <span>${lastEv ? esc(lastEv.msg) : ""}</span>
         </div>
       </article>`;
@@ -733,16 +815,16 @@ function renderFarmer() {
   for (const b of root.querySelectorAll(".act-sim")) {
     b.addEventListener("click", async () => {
       const r = await apiJson(`/api/tasks/${b.dataset.id}/simulate`, { method: "POST", body: JSON.stringify({ direction: "pingpong" }) });
-      toast(`Cycle: ${r.action}`);
+      toast(`Putaran: ${r.action}`);
       await refreshAll();
     });
   }
   for (const b of root.querySelectorAll(".act-topup")) {
     b.addEventListener("click", async () => {
-      const amt = window.prompt("Top-up SOL (min 0.01):", "0.25");
+      const amt = window.prompt("Tambah berapa SOL? (min 0.01)", "0.25");
       if (!amt) return;
       await apiJson(`/api/tasks/${b.dataset.id}/topup`, { method: "POST", body: JSON.stringify({ amount_sol: Number(amt) }) });
-      toast(`Queued +${amt} SOL`);
+      toast(`+${amt} SOL masuk antrean`);
       await refreshAll();
     });
   }
@@ -750,14 +832,15 @@ function renderFarmer() {
     b.addEventListener("click", async () => {
       const act = b.dataset.run === "true" ? "pause" : "resume";
       await apiJson(`/api/tasks/${b.dataset.id}/${act}`, { method: "POST" });
-      toast(`Task ${act}d`);
+      toast(act === "pause" ? "Posisi dipause" : "Posisi lanjut");
       await refreshAll();
     });
   }
   for (const b of root.querySelectorAll(".act-close")) {
     b.addEventListener("click", async () => {
+      if (b.dataset.live === "true" && !window.confirm("Tutup posisi LIVE ini? Transaksinya asli.")) return;
       await apiJson(`/api/tasks/${b.dataset.id}/close`, { method: "POST", body: JSON.stringify({ reason: "Manual close" }) });
-      toast("Task closed & logged to Journal");
+      toast("Posisi ditutup, hasilnya ada di Riwayat");
       await refreshAll();
     });
   }
@@ -799,21 +882,21 @@ function renderBacktest() {
       <div class="regime-name">${esc(r.regime.replace(/_/g, " "))}</div>
       <div class="metric-val ${r.pnl_pct >= 0 ? "pos" : "neg"}">${fmtPct(r.pnl_pct, true)}</div>
       ${sparkSvg(r.equity_curve)}
-      <div class="pool-sub">Fees ${Number(r.fees_earned_sol).toFixed(3)} · ${r.rebalance_count} flips</div>
+      <div class="pool-sub">Fee ${Number(r.fees_earned_sol).toFixed(3)} · ${r.rebalance_count}× pindah</div>
       <div class="pool-sub">${esc(r.close_reason)}</div>
     </div>`).join("");
 
   root.innerHTML = `
     <div class="tablewrap">
-      <table>
+      <table class="stack">
         <thead>
           <tr>
-            <th>Strategy / Exit Rule</th>
-            <th class="r">Win</th>
-            <th class="r">Avg PnL</th>
-            <th class="r">LORO Ex-Best</th>
-            <th class="r">Max DD</th>
-            <th class="r">Swap/Tax SOL</th>
+            <th>Aturan keluar</th>
+            <th class="r">Untung</th>
+            <th class="r">Rata-rata</th>
+            <th class="r">Tanpa yang terbaik</th>
+            <th class="r">Turun terdalam</th>
+            <th class="r">Biaya swap + pajak</th>
           </tr>
         </thead>
         <tbody>${rows}</tbody>
@@ -826,37 +909,37 @@ function renderJournal() {
   const root = $("#journalRoot");
   const s = state.journal?.summary || {};
   const entries = state.journal?.entries || [];
-  const line = (name, x = {}) => `${name}: ${x.total_tasks || 0} closed · Win ${Number(x.win_rate_pct || 0).toFixed(1)}% · Net ${fmtSol(x.total_pnl_sol, true)} SOL`;
-  $("#journalSummary").textContent = `${line("LIVE REAL SOL", s.live)} | ${line("PAPER", s.paper)}`;
+  const line = (name, x = {}) => `${name}: ${x.total_tasks || 0} ditutup, ${Number(x.win_rate_pct || 0).toFixed(0)}% untung, ${fmtSol(x.total_pnl_sol, true)} SOL`;
+  $("#journalSummary").textContent = s.live?.total_tasks ? `${line("Paper", s.paper)}. ${line("Live", s.live)}` : line("Paper", s.paper);
 
   if (!entries.length) {
-    root.innerHTML = `<div class="state-box"><h3>No closed tasks yet</h3><p>Close a Paper or Live task to log True Net PnL here.</p></div>`;
+    root.innerHTML = `<div class="state-box"><h3>Belum ada riwayat</h3><p>Posisi yang sudah ditutup muncul di sini.</p></div>`;
     return;
   }
 
   root.innerHTML = `
-    <table>
+    <div class="tablewrap"><table class="stack">
       <thead>
-        <tr><th>Pool</th><th class="r">Initial</th><th class="r">Fees</th><th class="r">Net PnL</th><th class="r">Flips</th><th>Exit Reason</th></tr>
+        <tr><th>Koin</th><th class="r">Modal</th><th class="r">Fee</th><th class="r">Hasil bersih</th><th class="r">Pindah bin</th><th>Alasan keluar</th></tr>
       </thead>
       <tbody>
         ${entries.map(e => `
           <tr>
-            <td><strong>${esc(e.symbol)}/SOL</strong> <span class="badge">${e.bins}b · ${e.dry_run ? "PAPER" : "LIVE REAL SOL"}${e.simulated ? " · SIMULATED" : ""}</span></td>
+            <td><strong>${esc(e.symbol)}</strong> <span class="badge ${e.dry_run ? "badge-info" : "badge-danger"}">${e.dry_run ? "PAPER" : "LIVE"}</span>${e.simulated ? ' <span class="badge">SIMULASI</span>' : ""}</td>
             <td class="r">${Number(e.initial_sol).toFixed(3)}</td>
             <td class="r pos">${Number(e.fees_sol).toFixed(4)}</td>
             <td class="r ${e.pnl_sol >= 0 ? "pos" : "neg"}"><strong>${fmtSol(e.pnl_sol, true)}</strong> (${fmtPct(e.pnl_pct, true)})</td>
-            <td class="r">${e.rebalance_count}x</td>
-            <td>${esc(e.close_reason)}</td>
+            <td class="r">${e.rebalance_count}×</td>
+            <td class="wrap">${esc(say(e.close_reason))}</td>
           </tr>`).join("")}
       </tbody>
-    </table>`;
+    </table></div>`;
 }
 
 function renderFeed() {
   const list = $("#actList");
   if (!state.feed.length) {
-    list.innerHTML = `<div class="act-row"><span class="muted">No events yet</span></div>`;
+    list.innerHTML = `<div class="act-row"><span class="muted">Belum ada aktivitas</span></div>`;
     return;
   }
   list.innerHTML = state.feed.slice(0, 15).map(ev => `
@@ -894,7 +977,7 @@ async function runScan() {
     state.screener = await apiJson("/api/screener/scan", { method: "POST", body: JSON.stringify({ inspect_onchain: true }) });
     state.loading = false;
     await refreshAll();
-    toast("Screener refreshed");
+    toast("Scan selesai");
   } catch (e) {
     state.loading = false;
     state.error = e.message;
@@ -956,7 +1039,10 @@ async function refreshAll() {
     renderFarmer();
     renderArena(state.arena);
     renderLab(lab, sc.pools || []);
+    state.study = study;
+    state.backlog = backlog;
     renderStudy(study);
+    showHome();
     renderBacklog(backlog, sc.pools || []);
     renderJournal();
     renderFeed();
@@ -970,9 +1056,14 @@ async function refreshAll() {
 }
 
 // Event listeners
-for (const b of $$(".topnav .tab, .bottomnav button")) {
-  b.addEventListener("click", () => switchView(b.dataset.view));
-}
+document.addEventListener("click", e => {
+  const b = e.target.closest(".top [data-view], .subnav [data-view], [data-group]");
+  if (b) switchView(b.dataset.view || GROUPS[b.dataset.group][0][0]);
+});
+// On a phone each row becomes a card, so every cell carries its column name.
+new MutationObserver(() => {
+  for (const td of $$("table.stack tbody td:not([data-label])")) td.dataset.label = td.closest("table").tHead.rows[0].cells[td.cellIndex]?.firstChild?.textContent.trim() || "";
+}).observe(document.body, { childList: true, subtree: true });
 for (const b of $$("#modeSeg button")) {
   b.addEventListener("click", () => setMode(b.dataset.m));
 }
@@ -987,7 +1078,7 @@ for (const b of $$("#winSeg button")) {
 $("#columnToggle").addEventListener("click", () => {
   state.microColumns = !state.microColumns;
   $("#columnToggle").setAttribute("aria-pressed", String(state.microColumns));
-  $("#columnToggle").textContent = state.microColumns ? "Trader view" : "Microstructure";
+  $("#columnToggle").textContent = state.microColumns ? "Tampilan biasa" : "Data mikro";
   renderRadar();
 });
 
@@ -1004,11 +1095,11 @@ $("#closeSettingsBtn").addEventListener("click", () => $("#settingsModal").close
 $("#btForm").addEventListener("submit", e => { e.preventDefault(); runBacktest(); });
 
 $("#stressTest")?.addEventListener("click", async () => {
-  $("#stressOutput").textContent = "Running synthetic 5-mint LOTO stress…";
+  $("#stressOutput").textContent = "Lagi diuji…";
   try {
     const res = await apiJson("/api/backtest", { method: "POST", body: JSON.stringify({ mode: "stress" }) });
     const wf = res.walk_forward || {};
-    $("#stressOutput").textContent = `Synthetic · ${res.validation_status} · ${Object.keys(res.loto || {}).length} mints · P95 DD ${metric(wf.p95_drawdown_pct, "%")} · P99 DD ${metric(wf.p99_drawdown_pct, "%")}`;
+    $("#stressOutput").textContent = `Data buatan · ${res.validation_status} · ${Object.keys(res.loto || {}).length} koin · P95 DD ${metric(wf.p95_drawdown_pct, "%")} · P99 DD ${metric(wf.p99_drawdown_pct, "%")}`;
   } catch (e) {
     $("#stressOutput").textContent = e.message;
   }
@@ -1044,7 +1135,7 @@ $("#settingsForm").addEventListener("submit", async e => {
       }),
     });
     $("#settingsModal").close();
-    toast("Settings saved");
+    toast("Pengaturan disimpan");
     await refreshAll();
   } catch (err) {
     toast(err.message);
@@ -1053,26 +1144,27 @@ $("#settingsForm").addEventListener("submit", async e => {
 
 $("#btnResetSettings").addEventListener("click", async () => {
   await apiJson("/api/settings/reset", { method: "POST" });
-  toast("Settings reset");
+  toast("Pengaturan balik ke awal");
   await refreshAll();
 });
 
 window.addEventListener("keydown", e => {
   if (e.target.matches("input,select,textarea")) return;
-  if (e.key === "/") { e.preventDefault(); $("#qSearch").focus(); }
-  if (e.key === "1") switchView("radar");
-  if (e.key === "2") switchView("farmer");
-  if (e.key === "3") switchView("backtest");
-  if (e.key === "4") switchView("journal");
-  if (e.key === "5") switchView("arena");
-  if (e.key === "6") switchView("lab");
-  if (e.key === "7") switchView("backlog");
-  if (e.key === "Escape") $("#actPanel").classList.add("hidden");
+  if (e.metaKey || e.ctrlKey || e.altKey || document.querySelector("dialog[open]")) return;
+  if (e.key === "/") { e.preventDefault(); switchView("radar"); $("#qSearch").focus(); }
+  const group = Object.values(GROUPS)[Number(e.key) - 1];
+  if (group) switchView(group[0][0]);
+  if (e.key === "Escape") {
+    $("#actPanel").classList.add("hidden");
+    if (document.body.classList.contains("detail-open")) switchView("radar");
+  }
 });
 
 initArena({ api: apiJson, notify: toast, refresh: refreshAll });
 initStudy({ api: apiJson, notify: toast, refresh: refreshAll });
 initLab({ api: apiJson, notify: toast, refresh: refreshAll });
 initBacklog({ api: apiJson, notify: toast, refresh: refreshAll, currentView: () => state.view, previousView: () => state.previousView || "" });
+window.addEventListener("popstate", route);
+route();
 refreshAll();
 setInterval(() => { if (!document.hidden) refreshAll(); }, 10000);

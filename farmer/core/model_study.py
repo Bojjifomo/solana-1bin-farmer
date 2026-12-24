@@ -247,13 +247,13 @@ class ModelStudy(CoinLab):
             spare = spare or (f and (row, f))
         else:
             if not spare:
-                self.note = "No untested pool fits right now. Looking again every minute."
+                self.note = "Belum ada koin baru yang pas. Dicari lagi tiap menit."
                 return
             row, f = spare
         self.tested[row["token_mint"]] = now
         rug = self._rugcheck(row["token_mint"])
         if (rug.get("tax_pct") or 0) > 0 or any("transfer fee" in str(r).lower() for r in rug.get("risks") or []):
-            self.note = f"Skipped {row['symbol']}: it has a transfer tax."
+            self.note = f"{row['symbol']} dilewati karena ada pajak transfer."
             return
         coin = self.start(row, SIZE_SOL, cfg, rug)
         with self._lock:
@@ -270,7 +270,9 @@ class ModelStudy(CoinLab):
                                "calm": is_calm(c["features"]) if c.get("features") else None} for c in self.coins}
             return {"enabled": self.enabled, "running": [{**c, **extra[c["id"]]} for c in base["coins"]],
                     "error": self.error, "feed_error": self.feed.error, "note": self.note, "discarded": self.discarded,
-                    "trials": len(self.results), "size_sol": SIZE_SOL, "evaluation": evaluate(self.results)}
+                    "trials": len(self.results), "size_sol": SIZE_SOL, "evaluation": evaluate(self.results),
+                    "tape": [{"symbol": r["symbol"], "net_4h_pct": r["net_4h_pct"]}
+                             for r in list({r["token_mint"]: r for r in self.results}.values())[-120:]]}
 
     def report(self) -> str:
         view = self.view()
