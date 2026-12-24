@@ -118,7 +118,7 @@ def check(browser, base, runtime, width, height, output):
         assert not issues, (name, issues[:8])
         assert not errors, (name, errors)
         if output:
-            page.screenshot(path=output / f"arena-{name}-{width}.png", full_page=width < 640 or name in ("scorecard", "stress", "lab"))
+            page.screenshot(path=output / f"arena-{name}-{width}.png", full_page=width < 640 or name in ("scorecard", "stress", "lab", "backlog"))
 
     page.goto(base)
     nav = ".bottomnav" if width < 640 else ".topnav"
@@ -217,6 +217,26 @@ def check(browser, base, runtime, width, height, output):
     audit("lab-empty")
     page.click(f'{nav} [data-view="arena"]')
 
+    # Backlog: a note, the recorded refusal, a report the operator can copy, and no executor call.
+    page.click("#btnBacklog")
+    page.wait_for_selector("#backlogRoot table")
+    page.fill("#noteText", "Coin Lab button did nothing")
+    page.click("#noteForm button")
+    page.wait_for_selector("#backlogRoot h3")
+    page.click("#rehearseBtn")
+    page.wait_for_selector("#rehearseBtn:not([disabled])")
+    text = page.inner_text("#backlogRoot")
+    for expected in ("Coin Lab button did nothing", "/api/backlog/rehearse", "live scan", "Activity"):
+        assert expected in text, (expected, text)
+    page.click("#copyReport")
+    page.wait_for_selector("#reportBox:not([hidden])")
+    report = page.input_value("#reportText")
+    assert "Coin Lab button did nothing" in report and "## Errors" in report, report
+    assert page.is_hidden("#staleBar")
+    errors[:] = [e for e in errors if "400" not in e]  # The browser logs the refusal itself.
+    audit("backlog")
+    page.click(f'{nav} [data-view="arena"]')
+
     # Offline start is refused with a visible reason. The refusal itself logs one 400.
     page.click("#arenaToggle")
     page.locator("#toast", has_text="unavailable offline").wait_for()
@@ -227,7 +247,7 @@ def check(browser, base, runtime, width, height, output):
     cfg = runtime.settings.load()
     assert cfg["farmer"]["default_dry_run"] is True and cfg["auto_spawn"]["enabled"] is False
     page.close()
-    print(f"PASS {width}x{height} depth, scorecard, stress, lock, override, preset edit and prefilled paper launch, coin lab")
+    print(f"PASS {width}x{height} depth, scorecard, stress, lock, override, preset edit and prefilled paper launch, coin lab, backlog")
 
 
 def main():

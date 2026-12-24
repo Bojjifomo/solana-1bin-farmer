@@ -49,6 +49,22 @@ FARMER_OFFLINE=1 python3 scripts/check_layout.py        # needs Playwright + Chr
 FARMER_OFFLINE=1 python3 scripts/check_arena_layout.py
 ```
 
+## Backlog
+
+Press **Backlog** in the header when something breaks. It keeps today's errors, slow steps, actions and your
+own notes in `data/backlog.json`, and replaces that file at local midnight.
+
+1. Write what you saw and press **Save note**.
+2. Press **Copy report for Claude** and paste it into the chat the same day.
+
+Private keys, RPC URLs, bot tokens and anything that looks like one are removed before saving. Do not type a
+seed phrase into a note, because ordinary words cannot be recognised as a secret.
+
+**Live rehearsal** builds the real opening transaction and has the chain simulate it. It never signs or sends.
+It needs a public address that holds SOL. It does not test landing, rebalancing or closing.
+
+A red bar appears when the server still runs older code than the files on disk.
+
 ## Coin Lab
 
 Pick any coin from a live scan, set a size and press **Test this coin**. Everything is on paper.
