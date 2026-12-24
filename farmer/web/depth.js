@@ -60,41 +60,41 @@ function histogram(data, stats, size, mine, picked) {
     </g>`);
   }
   const wall = stats.known
-    ? `<path class="dz-wall" d="M${x(-3) + 1} 20v-5H${x(-1) - 1}v5" /><text class="dz-note" x="${x(-2)}" y="11">Wall ${stats.wall.toFixed(1)}×</text>`
+    ? `<path class="dz-wall" d="M${x(-3) + 1} 20v-5H${x(-1) - 1}v5" /><text class="dz-note" x="${x(-2)}" y="11">Tembok ${stats.wall.toFixed(1)}×</text>`
     : "";
-  return `<svg class="dz" viewBox="0 0 ${(radius * 2 + 1) * COL} ${BASE + 18}" role="img" aria-label="Liquidity per bin, from ${-radius} to +${radius}">
+  return `<svg class="dz" viewBox="0 0 ${(radius * 2 + 1) * COL} ${BASE + 18}" role="img" aria-label="Likuiditas per bin, dari ${-radius} sampai +${radius}">
     <line class="dz-base" x1="0" x2="${(radius * 2 + 1) * COL}" y1="${BASE}" y2="${BASE}" />
     <line class="dz-mid" x1="${x(0) + COL / 2}" x2="${x(0) + COL / 2}" y1="20" y2="${BASE}" />
-    <text class="dz-note" x="${x(0) + COL / 2}" y="11">Active</text>
+    <text class="dz-note" x="${x(0) + COL / 2}" y="11">Harga</text>
     ${wall}${columns.join("")}</svg>`;
 }
 
 function readout(data, offset, size, mine) {
   const b = data.view.find(v => v.offset === offset);
-  if (!b) return `Bin ${signed(offset)} · outside the inspected range`;
+  if (!b) return `Bin ${signed(offset)} · di luar rentang`;
   const step = (data.bin_step_bps || 0) / 10000;
   const move = ((1 + step) ** offset - 1) * 100;
   const own = !mine.task && offset >= mine.lower && offset <= mine.upper;
-  return `Bin ${signed(offset)} (${move >= 0 ? "+" : ""}${move.toFixed(2)}%) · ${sol(b.sol)} SOL + ${sol(b.tok_sol_eq)} in token`
-    + (own ? ` · you ${((100 * size) / (size + b.total)).toFixed(1)}%` : "");
+  return `Bin ${signed(offset)} (${move >= 0 ? "+" : ""}${move.toFixed(2)}%) · ${sol(b.sol)} SOL + ${sol(b.tok_sol_eq)} dalam token`
+    + (own ? ` · lu ${((100 * size) / (size + b.total)).toFixed(1)}%` : "");
 }
 
 function sparkline(history) {
-  if (history.length < 2) return `<div class="muted">No history yet. It builds from verified scans while the app runs.</div>`;
+  if (history.length < 2) return `<div class="muted">Belum ada riwayat. Kekumpul selama app jalan.</div>`;
   const values = history.map(h => h.share_pct);
   const [min, max] = [Math.min(...values), Math.max(...values)];
   const span = Math.max(max - min, 0.01);
   const t0 = history[0].ts, t1 = history[history.length - 1].ts;
   const points = history.map(h => `${(((h.ts - t0) / Math.max(t1 - t0, 1)) * 336 + 2).toFixed(1)},${(30 - ((h.share_pct - min) / span) * 26).toFixed(1)}`);
   const minutes = Math.round((t1 - t0) / 60);
-  return `<svg class="dz-spark" viewBox="0 0 340 34" role="img" aria-label="Share of the entry bin over time"><polyline points="${points.join(" ")}" /></svg>
-    <div class="depth-axis"><span>${minutes} min ago ${values[0].toFixed(1)}%</span><span>now ${values[values.length - 1].toFixed(1)}%</span></div>`;
+  return `<svg class="dz-spark" viewBox="0 0 340 34" role="img" aria-label="Porsi bin masuk dari waktu ke waktu"><polyline points="${points.join(" ")}" /></svg>
+    <div class="depth-axis"><span>${minutes} mnt lalu ${values[0].toFixed(1)}%</span><span>sekarang ${values[values.length - 1].toFixed(1)}%</span></div>`;
 }
 
 /** `task` is an open task on this pool. Without one, the planned bid is drawn as a ghost bar. */
 export function renderDepth(box, { data, error, size, bins, task, picked, onPick }) {
   if (!data) {
-    box.innerHTML = `<div class="depth-head"><span class="kv-k">Bin Depth</span></div><p class="muted" role="status">${error ? `Depth unavailable. ${esc(error)}` : "Loading depth…"}</p>`;
+    box.innerHTML = `<div class="depth-head"><h3>Likuiditas per bin</h3></div><p class="muted" role="status">${error ? `Nggak bisa dibaca. ${esc(error)}` : "Memuat…"}</p>`;
     return;
   }
   const mine = task
@@ -102,35 +102,35 @@ export function renderDepth(box, { data, error, size, bins, task, picked, onPick
     : { lower: -bins, upper: -1 };
   const stats = depthStats(data);
   const age = data.observed_at ? Math.max(0, Math.round(Date.now() / 1000 - data.observed_at)) : null;
-  const source = { onchain: "On-chain", scan: "On-chain at last scan", estimated: "Estimated, not observed" }[data.source];
+  const source = { onchain: "On-chain", scan: "On-chain waktu scan", estimated: "Perkiraan, bukan data asli" }[data.source];
   const fee = data.effective_fee_pct ?? data.base_fee_pct;
   const step = (data.bin_step_bps || 0) / 100;
   const share = v => (stats.target > 0 ? `${((100 * v) / (v + stats.target)).toFixed(1)}%` : "—");
   const pick = picked ?? -1;
-  const wallText = !stats.known ? "Unverified"
-    : stats.air.length ? `Air pocket at ${stats.air.join(", ")}` : stats.wall >= 1.5 ? "Support wall" : "Thin support";
+  const wallText = !stats.known ? "Belum pasti"
+    : stats.air.length ? `Kosong di bin ${stats.air.join(", ")}` : stats.wall >= 1.5 ? "Ada tembok beli" : "Tipis";
 
   box.innerHTML = `
     <div class="depth-head">
-      <span class="kv-k">Bin Depth ±${data.radius}</span>
-      <span class="${data.source === "estimated" ? "warn" : "muted"} mono">${source}${age != null ? ` · ${age}s ago` : ""}</span>
+      <h3>Likuiditas per bin</h3>
+      <span class="${data.source === "estimated" ? "warn" : "muted"} mono">${source}${age != null ? ` · ${age} dtk lalu` : ""}</span>
     </div>
     <div class="dz-legend">
-      <span class="k-sol">Bid (SOL)</span><span class="k-tok">Ask (token)</span>
-      <span class="k-own">${task ? `Your ${task.dry_run ? "paper" : "LIVE"} bin` : "Your planned bid"}</span>
+      <span class="k-sol">Beli (SOL)</span><span class="k-tok">Jual (token)</span>
+      <span class="k-own">${task ? `Bin ${task.dry_run ? "paper" : "LIVE"} lu` : "Rencana lu"}</span>
     </div>
     ${histogram(data, stats, size, mine, pick)}
-    <label class="dz-pick"><span class="kv-k">Inspect bin</span>
+    <label class="dz-pick"><span class="kv-k">Lihat bin</span>
       <input type="range" id="depthPick" min="${-data.radius}" max="${data.radius}" step="1" value="${pick}" aria-describedby="depthRead" /></label>
     <output class="plan-preview" id="depthRead" for="depthPick">${readout(data, pick, size, mine)}</output>
-    <div class="kv-k">Your share of bin −1 after dilution</div>
+    <div class="kv-k">Porsi lu di bin −1</div>
     <div class="dz-shares">${SIZES.map(v => `<div class="${v === size ? "on" : ""}"><span>${v} SOL</span><b>${share(v)}</b></div>`).join("")}</div>
     <div class="micro-grid">
-      <div><div class="kv-k">${data.effective_fee_pct != null ? "Effective" : "Base"} fee vs bin step</div>
+      <div><div class="kv-k">Fee ${data.effective_fee_pct != null ? "efektif" : "dasar"} ÷ bin step</div>
         <div class="kv-v">${ok(fee) && step ? `${fee.toFixed(2)}% / ${step.toFixed(2)}% = ${(fee / step).toFixed(1)}×` : "—"}</div></div>
-      <div><div class="kv-k">Below your bid</div><div class="kv-v ${stats.air.length ? "neg" : stats.wall >= 1.5 ? "pos" : ""}">${wallText}</div></div>
+      <div><div class="kv-k">Di bawah bid lu</div><div class="kv-v ${stats.air.length ? "neg" : stats.wall >= 1.5 ? "pos" : ""}">${wallText}</div></div>
     </div>
-    <div class="kv-k dz-gap">Crowding decay · share of bin −1</div>
+    <div class="kv-k dz-gap">Porsi bin −1 dari waktu ke waktu</div>
     ${sparkline(data.history || [])}`;
 
   const show = offset => {

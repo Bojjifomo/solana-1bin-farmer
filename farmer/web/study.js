@@ -1,88 +1,112 @@
 // Model Study: one fixed strategy on many coins, and which kinds of coin suit it.
-import { esc } from "./depth.js?v=2";
-import { copyText } from "./backlog.js?v=2";
+import { esc } from "./depth.js?v=3";
+import { copyText } from "./backlog.js?v=3";
 
 const $ = sel => document.querySelector(sel);
 let api, notify, refresh, last;
 
-const pct = v => (Number.isFinite(v) ? `${v >= 0 ? "+" : ""}${v.toFixed(2)}%` : "—");
+export const pct = (v, digits = 2) => (Number.isFinite(v) ? `${v >= 0 ? "+" : ""}${v.toFixed(digits)}%` : "—");
 const tone = v => (v > 0 ? "pos" : v < 0 ? "neg" : "");
-const VERDICT = { clear: "badge-OPEN", leaning: "badge-CAREFUL" };
-const table = (head, rows) => `<div class="tablewrap"><table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+const VERDICT = { clear: ["badge-OPEN", "Jelas"], leaning: ["badge-CAREFUL", "Condong"], "no difference": ["badge-SKIP", "Nggak ngaruh"], "too few coins": ["badge-SKIP", "Data kurang"] };
+const TRAIT = {
+  "Calm coin (small swings, flat last hour)": "Koin tenang atau nggak", "Average 5-minute swing": "Rata-rata gerak per 5 menit",
+  "Price move over 1h, up or down": "Gerak harga 1 jam terakhir", "Pool age": "Umur pool", "Market cap": "Market cap", "Pool TVL": "TVL pool",
+  "1h volume / TVL": "Volume 1 jam ÷ TVL", "Fee / bin step": "Fee ÷ bin step",
+};
+const sideName = l => ({ calm: "Tenang", other: "Nggak tenang" })[l] || l.replace(/^under /, "Di bawah ").replace(/ or more$/, " ke atas");
+const table = (head, rows) => `<div class="tablewrap"><table class="stack"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+const elapsed = c => (Date.now() / 1000 - c.started_at) / 3600;
+const net = c => (100 * c.lanes[0].net_sol) / c.size_sol;
 
 function traits(f) {
   if (!f) return "";
-  return [`swing ${f.swing_5m_pct.toFixed(1)}%`, `1h move ${f.move_1h_pct.toFixed(1)}%`, f.age_h == null ? "" : `age ${f.age_h < 48 ? `${f.age_h.toFixed(0)}h` : `${(f.age_h / 24).toFixed(0)}d`}`,
-    f.mcap_usd ? `mcap $${f.mcap_usd >= 1e6 ? `${(f.mcap_usd / 1e6).toFixed(1)}M` : `${Math.round(f.mcap_usd / 1e3)}K`}` : ""].filter(Boolean).join(" · ");
+  return [`gerak ${f.swing_5m_pct.toFixed(1)}%/5m`, `1 jam ${f.move_1h_pct.toFixed(1)}%`, f.age_h == null ? "" : `umur ${f.age_h < 48 ? `${f.age_h.toFixed(0)} jam` : `${(f.age_h / 24).toFixed(0)} hari`}`,
+    f.mcap_usd ? `MC $${f.mcap_usd >= 1e6 ? `${(f.mcap_usd / 1e6).toFixed(1)}M` : `${Math.round(f.mcap_usd / 1e3)}K`}` : ""].filter(Boolean).join(" · ");
 }
 
 function side(s) {
-  return s.n ? `${esc(s.label)}<div class="pool-sub"><span class="${tone(s.median_pct)}">${pct(s.median_pct)}</span> median · ${s.win_pct}% won · ${s.n} coins</div>`
-    : `${esc(s.label)}<div class="pool-sub">no coins yet</div>`;
+  return s.n ? `${esc(sideName(s.label))}<div class="pool-sub"><span class="${tone(s.median_pct)}">${pct(s.median_pct)}</span> median · ${s.win_pct}% untung · ${s.n} koin</div>`
+    : `${esc(sideName(s.label))}<div class="pool-sub">belum ada koin</div>`;
 }
 
-const coinRow = r => `<tr><td><strong>${esc(r.symbol)}</strong>${r.tax_verified ? "" : `<div class="pool-sub">tax unverified</div>`}</td>
-  <td class="r ${tone(r.net_4h_pct)}"><strong>${pct(r.net_4h_pct)}</strong></td><td class="r">${pct(r.net_pct)}<div class="pool-sub">${r.hours.toFixed(1)}h</div></td>
-  <td class="r">${r.rebalances}</td><td>${traits(r.features)}</td></tr>`;
+const coinRow = r => `<tr><td><strong>${esc(r.symbol)}</strong>${r.tax_verified ? "" : `<div class="pool-sub">pajak token belum pasti</div>`}</td>
+  <td class="r ${tone(r.net_4h_pct)}"><strong>${pct(r.net_4h_pct)}</strong></td><td class="r">${pct(r.net_pct)}<div class="pool-sub">${r.hours.toFixed(1)} jam</div></td>
+  <td class="r">${r.rebalances}×</td><td class="wrap">${traits(r.features)}</td></tr>`;
 
-function runningRow(c) {
-  const lane = c.lanes[0], hours = (Date.now() / 1000 - c.started_at) / 3600;
-  return `<tr><td><strong>${esc(c.symbol)}</strong><div class="pool-sub">${c.calm ? "calm" : "other"}</div></td>
-    <td class="r ${tone(lane.net_sol)}"><strong>${pct((100 * lane.net_sol) / c.size_sol)}</strong></td>
-    <td class="r">${hours.toFixed(1)}h<div class="pool-sub">${c.net_4h_pct == null ? "of 4h" : "extended, ahead at 4h"}</div></td><td class="r">${lane.rebalances}</td><td>${traits(c.features)}</td></tr>`;
+const runningRow = c => `<tr><td><strong>${esc(c.symbol)}</strong><div class="pool-sub">${c.calm ? "tenang" : "nggak tenang"}</div></td>
+  <td class="r ${tone(net(c))}"><strong>${pct(net(c))}</strong></td>
+  <td class="r">${elapsed(c).toFixed(1)} jam<div class="pool-sub">${c.net_4h_pct == null ? "dinilai di jam ke-4" : "untung, lanjut sampai 24 jam"}</div></td>
+  <td class="r">${c.lanes[0].rebalances}×</td><td class="wrap">${traits(c.features)}</td></tr>`;
+
+/** One tile per coin: finished coins by result, then the ones running, then what is still needed. */
+export function studyBoard(study) {
+  const { coins, target } = study.evaluation;
+  const done = study.tape.map(t => `<li class="tile ${t.net_4h_pct > 0 ? "won" : "lost"}"><b>${esc(t.symbol)}</b><span>${pct(t.net_4h_pct, 1)}</span></li>`);
+  const waiting = study.running.filter(c => c.net_4h_pct == null).map(c => `<li class="tile live"><b>${esc(c.symbol)}</b><span class="${tone(net(c))}">${pct(net(c), 1)}</span>
+    <progress max="4" value="${Math.min(4, elapsed(c)).toFixed(2)}" aria-label="${esc(c.symbol)}, ${elapsed(c).toFixed(1)} dari 4 jam"></progress></li>`);
+  const empty = Math.max(0, target - coins - waiting.length);
+  return `<ul class="board" aria-label="Hasil per koin di jam ke-4">${done.join("")}${waiting.join("")}${`<li class="tile empty" aria-hidden="true"></li>`.repeat(empty)}</ul>`;
 }
 
-function verdictLine(ev) {
-  const calm = ev.patterns[0];
-  if (ev.coins < ev.target) return `${ev.coins} of ${ev.target} coins finished. Too early to judge${ev.coins ? ", so read the tables as a preview" : ""}.`;
-  if (calm.verdict === "too few coins") return `${ev.coins} coins finished, but one of the two groups is still too small.`;
-  if (calm.verdict === "no difference") return `${ev.coins} coins finished. Calm coins did not do reliably better, so the pattern from the wallets does not hold here.`;
-  return `${ev.coins} coins finished. ${calm.high.median_pct > calm.low.median_pct ? "Calm coins did better" : "Calm coins did worse"} (${calm.verdict}).`;
+/** The one sentence that says where the study stands. */
+export function studyHeadline(study) {
+  const ev = study.evaluation, calm = ev.patterns[0];
+  if (!study.enabled && !ev.coins) return "Studi belum jalan";
+  if (ev.coins < ev.target) return `${ev.coins} dari ${ev.target} koin selesai`;
+  if (calm.verdict === "too few coins") return `${ev.coins} koin selesai, tapi salah satu kelompok masih kurang`;
+  if (calm.verdict === "no difference") return "Koin tenang ternyata nggak lebih bagus";
+  return calm.high.median_pct > calm.low.median_pct ? "Koin tenang lebih cocok buat model ini" : "Koin tenang malah lebih jelek";
 }
 
 export function renderStudy(data) {
   if (data) last = data;
-  if (!last || $("#view-lab").hidden) return;
+  if (!last || $("#view-study").hidden) return;
   const ev = last.evaluation;
   const button = $("#studyToggle");
-  button.textContent = last.enabled ? "Stop study" : "Start study";
+  button.textContent = last.enabled ? "Stop studi" : "Mulai studi";
   button.classList.toggle("btn-primary", !last.enabled);
-  $("#studyNote").textContent = last.enabled ? "Running day and night" : "Off";
-  const coins = "<th>Coin</th><th class=\"r\">Net at 4h</th><th class=\"r\">Net at end</th><th class=\"r\">Moves</th><th>At entry</th>";
+  $("#studyNote").textContent = last.enabled ? "Jalan siang malam" : "Mati";
+  const coins = "<th>Koin</th><th class=\"r\">Hasil jam ke-4</th><th class=\"r\">Hasil akhir</th><th class=\"r\">Pindah bin</th><th>Kondisi waktu masuk</th>";
   $("#studyRoot").innerHTML = `
-    ${last.error ? `<div class="refusal" role="alert"><b>Model Study unavailable</b>${esc(last.error)}</div>` : ""}
-    ${last.enabled && last.feed_error ? `<div class="refusal"><b>Data feed</b>${esc(last.feed_error)}</div>` : ""}
-    <p><strong>${verdictLine(ev)}</strong></p>
-    <p class="muted">Copies the two wallets: ${last.size_sol} SOL, one bin under the price, follows the price, never swaps. It picks coins by itself and runs three at a time.
-      ${last.discarded ? `${last.discarded} interrupted trials were thrown away. ` : ""}${esc(last.note)}</p>
-    ${last.running.length ? `<h3>Running now</h3>${table("<th>Coin</th><th class=\"r\">Net now</th><th class=\"r\">Time</th><th class=\"r\">Moves</th><th>At entry</th>", last.running.map(runningRow).join(""))}` : ""}
-    ${ev.coins ? `<h3>What the coins have in common</h3>
-      <p class="muted">All coins: ${pct(ev.overall.median_pct)} median, ${pct(ev.overall.mean_pct)} average${ev.mean_without_best3_pct == null ? "" : `, ${pct(ev.mean_without_best3_pct)} without the best three`}, ${ev.overall.win_pct}% won. Measured 4 hours after entry.</p>
-      ${table("<th>Trait at entry</th><th>One side</th><th>Other side</th><th>Verdict</th>", ev.patterns.map(p => `<tr><td>${esc(p.name)}</td><td>${side(p.low)}</td><td>${side(p.high)}</td>
-        <td><span class="badge ${VERDICT[p.verdict] || "badge-SKIP"}">${esc(p.verdict)}</span></td></tr>`).join(""))}` : ""}
-    ${ev.suits.length ? `<h3>Suited the model</h3>${table(coins, ev.suits.map(coinRow).join(""))}` : ""}
-    ${ev.avoid.length ? `<h3>Did not suit it</h3>${table(coins, ev.avoid.map(coinRow).join(""))}` : ""}`;
+    ${last.error ? `<div class="refusal" role="alert"><b>Studi nggak bisa jalan</b>${esc(last.error)}</div>` : ""}
+    ${last.enabled && last.feed_error ? `<div class="refusal"><b>Data lagi bermasalah</b>${esc(last.feed_error)}</div>` : ""}
+    <h2 class="headline">${studyHeadline(last)}</h2>
+    <p class="lede">Meniru dua wallet itu: ${last.size_sol} SOL, 1 bin di bawah harga, ikut harga tanpa swap. Koin dipilih otomatis, tiga sekaligus.${ev.coins && ev.coins < ev.target ? " Masih terlalu awal buat disimpulkan." : ""}
+      ${last.discarded ? ` ${last.discarded} tes yang keputus dibuang.` : ""} ${esc(last.note)}</p>
+    ${studyBoard(last)}
+    ${last.running.length ? `<h2>Lagi dites</h2>${table("<th>Koin</th><th class=\"r\">Sekarang</th><th class=\"r\">Lama</th><th class=\"r\">Pindah bin</th><th>Kondisi waktu masuk</th>", last.running.map(runningRow).join(""))}` : ""}
+    ${ev.coins ? `<h2>Ciri yang membedakan</h2>
+      <p class="muted">Semua koin di jam ke-4: median ${pct(ev.overall.median_pct)}, rata-rata ${pct(ev.overall.mean_pct)}${ev.mean_without_best3_pct == null ? "" : `, atau ${pct(ev.mean_without_best3_pct)} tanpa tiga koin terbaik`}. ${ev.overall.win_pct}% untung.</p>
+      ${table("<th>Ciri waktu masuk</th><th>Kelompok 1</th><th>Kelompok 2</th><th>Kesimpulan</th>", ev.patterns.map(p => `<tr><td><strong>${esc(TRAIT[p.name] || p.name)}</strong></td><td>${side(p.low)}</td><td>${side(p.high)}</td>
+        <td><span class="badge ${VERDICT[p.verdict][0]}">${VERDICT[p.verdict][1]}</span></td></tr>`).join(""))}` : ""}
+    ${ev.suits.length ? `<h2>Koin yang cocok</h2>${table(coins, ev.suits.map(coinRow).join(""))}` : ""}
+    ${ev.avoid.length ? `<h2>Koin yang nggak cocok</h2>${table(coins, ev.avoid.map(coinRow).join(""))}` : ""}`;
+}
+
+export async function toggleStudy() {
+  try {
+    const enabled = !last?.enabled;
+    if (!enabled && last.running.length && !window.confirm(`Stop studi? ${last.running.length} koin yang lagi dites bakal ditutup. Yang belum 4 jam dibuang.`)) return;
+    await api("/api/study", { method: "POST", body: JSON.stringify({ enabled }) });
+    notify(enabled ? "Studi mulai jalan di paper" : "Studi berhenti. Hasil koin yang selesai tetap disimpan.");
+    await refresh();
+  } catch (err) {
+    notify(err.message);
+  }
+}
+
+export async function copyStudy() {
+  try {
+    const { report } = await api("/api/study/report");
+    $("#studyReport").hidden = false;
+    await copyText(report, $("#studyReport"));
+  } catch (err) {
+    notify(err.message);
+  }
 }
 
 export function initStudy(tools) {
   ({ api, notify, refresh } = tools);
-  $("#studyToggle").addEventListener("click", async () => {
-    try {
-      const enabled = !last?.enabled;
-      await api("/api/study", { method: "POST", body: JSON.stringify({ enabled }) });
-      notify(enabled ? "Model Study started on paper" : "Study stopped. Finished coins are kept.");
-      await refresh();
-    } catch (err) {
-      notify(err.message);
-    }
-  });
-  $("#studyCopy").addEventListener("click", async () => {
-    try {
-      const { report } = await api("/api/study/report");
-      $("#studyReport").hidden = false;
-      await copyText(report, $("#studyReport"));
-    } catch (err) {
-      notify(err.message);
-    }
-  });
+  $("#studyToggle").addEventListener("click", toggleStudy);
+  $("#studyCopy").addEventListener("click", copyStudy);
 }

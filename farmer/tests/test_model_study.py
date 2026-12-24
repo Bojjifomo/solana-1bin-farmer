@@ -125,7 +125,7 @@ class TestStudy(StudyCase):
         self.rug = {"verified": False, "tax_pct": None, "risks": ["Transfer fee enabled"]}
         self.go()
         self.assertEqual(self.study.coins, [])
-        self.assertIn("transfer tax", self.study.note)
+        self.assertIn("pajak transfer", self.study.note)
         self.rug = {"verified": False, "tax_pct": None}
         self.go(dt=61)
         self.assertEqual(len(self.study.coins), 1)
@@ -169,6 +169,7 @@ class TestEvaluate(StudyCase):
         self.assertIn("none yet", self.study.report())
         self.study.results = [result(0, 5.0), result(1, -5.0)]
         self.assertIn("T0 4h +5.00%", self.study.report())
+        self.assertEqual(self.study.view()["tape"], [{"symbol": "T0", "net_4h_pct": 5.0}, {"symbol": "T1", "net_4h_pct": -5.0}])
 
 
 class TestStudyApi(WebCase):

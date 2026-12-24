@@ -38,8 +38,12 @@ Node executor (read-only inspect) -> core/node_bridge.py ----^              |
 | File | Owns |
 |---|---|
 | `server.py` | HTTP routes, Host / Origin / client checks, strict JSON, background threads, depth cache |
-| `app.js` | State, refresh loop, Radar, launch form, Farmer, Backtest, Journal, settings |
+| `app.js` | State, menu groups and URL routing, refresh loop, Radar, launch form, Farmer, Backtest, Journal, settings |
 | `arena.js` | Scorecard, equity and cost charts, checklist, lock dialog, preset D form |
+| `home.js` | Beranda: picks the one next step, shortlist, open positions |
+| `chart.js` | Price chart in the coin detail, with a line at the bin |
+| `words.js` | Turns scanner and engine codes into plain Indonesian. Unknown text passes through |
+| `vendor/` | TradingView lightweight-charts 4.2.3 (Apache-2.0), served locally |
 | `backlog.js` | Notes, errors, timings, report copy, rehearsal form, browser error capture |
 | `study.js` | Model Study controls, pattern table, suited and unsuited coins |
 | `lab.js` | Coin Lab picker, variant table, swap economics line |
@@ -47,6 +51,10 @@ Node executor (read-only inspect) -> core/node_bridge.py ----^              |
 | `tokens.css`, `style.css` | Obsidian Pro tokens and components |
 
 CSP is `default-src 'self'`. Inline scripts and `style=""` attributes are blocked, so use classes or SVG attributes.
+
+Views sit in four menu groups (`GROUPS` in `app.js`). `table.stack` turns rows into cards on phones; labels come from the header.
+
+`GET /api/pool/<address>/candles` returns eight hours of 5-minute bars priced in SOL, cached for 60 seconds, empty offline.
 
 ## Endpoints added for the arena
 

@@ -21,6 +21,17 @@ python3 -m farmer web --port 8877
 ```
 Open `http://127.0.0.1:8877`.
 
+The app has four menu entries. The interface is in casual Indonesian, trading terms stay in English.
+
+| Menu | What it is for |
+|---|---|
+| **Beranda** | The one thing to do next, study progress, coins that pass the filter, open positions |
+| **Cari koin** | All scanned coins with a verdict, price chart, liquidity per bin and the start form |
+| **Posisi** | Open positions (**Terbuka**) and closed ones (**Riwayat**) |
+| **Riset** | Model Study, Coin Lab, Paper Arena, Backtest |
+
+Keys `1` to `4` switch menus and `/` searches. The address keeps the open view and coin, so refresh and Back work.
+
 Run a one-shot CLI scan:
 ```bash
 python3 -m farmer scan
@@ -55,19 +66,19 @@ Press **Backlog** in the header when something breaks. It keeps today's errors, 
 own notes in `data/backlog.json`, and replaces that file at local midnight.
 
 1. Write what you saw and press **Save note**.
-2. Press **Copy report for Claude** and paste it into the chat the same day.
+2. Press **Copy laporan buat Claude** and paste it into the chat the same day.
 
 Private keys, RPC URLs, bot tokens and anything that looks like one are removed before saving. Do not type a
 seed phrase into a note, because ordinary words cannot be recognised as a secret.
 
-**Live rehearsal** builds the real opening transaction and has the chain simulate it. It never signs or sends.
+**Gladi live** (live rehearsal) builds the real opening transaction and has the chain simulate it. It never signs or sends.
 It needs a public address that holds SOL. It does not test landing, rebalancing or closing.
 
 A red bar appears when the server still runs older code than the files on disk.
 
 ## Model Study
 
-In the Coin Lab view, press **Start study** once. It then runs day and night on paper, also after a restart.
+Open **Riset > Model Study** and press **Mulai studi** once. It then runs day and night on paper, also after a restart.
 
 - It copies the median of two public 1-bin wallets: 1.5 SOL, one bin under the price, follows the price
   without swapping, no time limit. A -10% stop loss and the down-flip limit apply. Settings do not change it.
@@ -79,15 +90,15 @@ In the Coin Lab view, press **Start study** once. It then runs day and night on 
 - Most new coins are Token-2022, whose transfer tax cannot be verified. They are tested and marked, but this bot
   refuses them live. Coins with a known transfer tax are skipped.
 - It shares the RPC budget with the Coin Lab and the arena, so leave those off for the cleanest data.
-- **Copy study report** gives the full result to paste into the chat.
+- **Copy laporan** gives the full result to paste into the chat.
 
 ## Coin Lab
 
-Pick any coin from a live scan, set a size and press **Test this coin**. Everything is on paper.
+Pick any coin from a live scan, set a size and start the test. Everything is on paper.
 
 - Eight placements run at once on the same data: 1, 2 or 3 bins below the active bin, or 3 bins wide,
-  each with two answers to going out of range. **Flip to ask** offers the token one bin up and pays no
-  swap. **Swap to SOL** sells the token and reopens the bid under the new price.
+  each with two answers to going out of range. **Balik jual** offers the token one bin up and pays no
+  swap. **Swap ke SOL** sells the token and reopens the bid under the new price.
 - Every variant re-enters by itself, after 10 minutes in SOL if it just closed at a loss.
 - **AUTO** starts after 30 minutes and copies whichever variant gained most over the last hour. It holds
   SOL when none gained. It never sees the future, so judge a coin by AUTO, not by the top row.

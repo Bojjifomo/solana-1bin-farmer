@@ -161,6 +161,7 @@ class AppRuntime:
         self._state_lock = threading.Lock()
         self.loop_errors: dict[str, dict[str, Any]] = {}
         self.depth_cache = DepthCache()
+        self.candle_cache = DepthCache(60)
         self.share_history: dict[str, deque] = {}
         self._wallet: tuple[float, dict[str, Any]] | None = None
         watch = self.backlog.watch
@@ -432,6 +433,25 @@ class AppRuntime:
             "ta": found["ta"] or ({"ta_signal": row.get("ta_signal", "NEUTRAL"), "ta_pass": row.get("ta_pass", False),
                                    "ta_summary": row.get("ta_summary", "")} if row else {}),
         }
+
+    def candles(self, pool: str) -> list[dict[str, float]]:
+        """Eight hours of 5-minute bars, priced in SOL. Empty when offline or unavailable."""
+        if os.environ.get("FARMER_OFFLINE") == "1":
+            return []
+        rows, _ = self.candle_cache.get(pool, lambda: self.backlog.timed("meteora.candles", api.get_ohlcv, pool, "5m", 8))
+        row = next((r for r in self.screener.last_rows if r["pool"] == pool), None) or {}
+        bars: dict[int, dict[str, float]] = {}
+        for r in rows:
+            try:
+                o, h, low, c = (float(r[k]) for k in ("open", "high", "low", "close"))
+                if min(o, h, low, c) <= 0:
+                    continue
+                if row.get("sol_is_x"):  # The pool quotes SOL in tokens, so flip it.
+                    o, h, low, c = 1 / o, 1 / low, 1 / h, 1 / c
+                bars[int(r["timestamp"])] = {"open": o, "high": h, "low": low, "close": c}
+            except (KeyError, TypeError, ValueError):
+                continue
+        return [{"time": t, **bars[t]} for t in sorted(bars)]
 
     def poll_active_tasks(self) -> None:
         cfg = self.settings.load()
@@ -796,12 +816,13 @@ def make_handler(runtime: AppRuntime):
                 self._send_json({"ok": True, "feed": runtime.feed})
                 return
 
-            if path.startswith("/api/pool/") and path.endswith("/depth"):
-                pool_addr = path[len("/api/pool/"):-len("/depth")]
+            if path.startswith("/api/pool/") and path.endswith(("/depth", "/candles")):
+                pool_addr, _, kind = path[len("/api/pool/"):].rpartition("/")
                 if not POOL_ID.fullmatch(pool_addr):
                     self._send_json({"ok": False, "error": "Invalid pool address"}, 400)
                     return
-                self._send_json(runtime.pool_depth(pool_addr))
+                self._send_json(runtime.pool_depth(pool_addr) if kind == "depth"
+                                else {"ok": True, "candles": runtime.candles(pool_addr)})
                 return
 
             self._serve_static(path)
