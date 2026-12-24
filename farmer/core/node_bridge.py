@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -10,6 +11,15 @@ from typing import Any
 
 EXECUTOR_DIR = Path(__file__).resolve().parent.parent / "executor"
 SCRIPT_PATH = EXECUTOR_DIR / "farmer_tx.mjs"
+
+
+def scrub(text: object, limit: int = 240) -> str:
+    """Short cause for the event log: no secrets, no link paths, no full wallets or signatures."""
+    s = " ".join(str(text)[-4000:].split())
+    s = re.sub(r"\[\s*(?:\d{1,3}\s*,\s*){31,}\d{1,3}\s*\]", "[hidden]", s)
+    s = re.sub(r"(\w+://)(?:[^\s/@'\"]*@)?([^\s/:?#'\")]+)[^\s'\")]*", r"\1\2", s)
+    s = re.sub(r"((?:api[-_]?key|key|token|secret|password|authorization|bearer)\"?\s*[=:\s]\s*\"?)[^\s\",&]+", r"\1[hidden]", s, flags=re.I)
+    return re.sub(r"\b(?:0x)?[A-Za-z0-9]{32,}\b", lambda m: m.group()[:6] + "…", s)[-limit:]
 
 
 def executor_ready() -> tuple[bool, str]:
@@ -39,7 +49,7 @@ def run_executor(args: list[str], timeout: int = 90) -> dict[str, Any]:
             timeout=timeout,
         )
     except subprocess.TimeoutExpired:
-        return {"ok": False, "error": "confirmation_unknown"}
+        return {"ok": False, "error": "confirmation_unknown", "cause": f"Executor timeout after {timeout}s"}
     except OSError:
         return {"ok": False, "error": "Executor unavailable"}
 
@@ -51,7 +61,8 @@ def run_executor(args: list[str], timeout: int = 90) -> dict[str, Any]:
                 return result
         except json.JSONDecodeError:
             pass
-    return {"ok": False, "error": "confirmation_unknown"}
+    return {"ok": False, "error": "confirmation_unknown",
+            "cause": f"Executor exit {proc.returncode}: {scrub(proc.stderr or 'no output')}"}
 
 
 def inspect_active_bin(pool: str, radius: int = 3) -> dict[str, Any]:

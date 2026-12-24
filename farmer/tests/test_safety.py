@@ -2,7 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from farmer.core import api, node_bridge, screener
 from farmer.core.engine import FarmerEngine
@@ -30,6 +30,16 @@ class SafetyTests(unittest.TestCase):
             self.assertFalse(node_bridge.run_executor(["--live"])["ok"])
             proc.assert_not_called()
 
+    def test_executor_failure_keeps_status_and_says_why(self):
+        crash = MagicMock(returncode=1, stdout="", stderr="Error: 429 https://rpc.example.com/v2/SECRETPATH?api-key=SECRETKEY " + "5" * 88)
+        with patch.dict("os.environ", {"FARMER_OFFLINE": "0"}), patch.object(node_bridge, "executor_ready", return_value=(True, "")), \
+                patch("subprocess.run", return_value=crash):
+            res = node_bridge.run_executor(["--action", "wallet"])
+        self.assertEqual((res["ok"], res["error"]), (False, "confirmation_unknown"))
+        self.assertIn("Executor exit 1: Error: 429 https://rpc.example.com", res["cause"])
+        self.assertNotIn("SECRET", res["cause"])
+        self.assertNotIn("5" * 40, res["cause"])
+
     def test_partial_close_is_durable_and_cannot_be_replayed(self):
         t = self.engine.create_task(**self.args)
         t.dry_run = False
@@ -37,7 +47,7 @@ class SafetyTests(unittest.TestCase):
         def timeout(args):
             path = Path(args[args.index("--intent") + 1])
             path.write_text(json.dumps({"state": "signed", "sig": "public"}) + "\n")
-            return {"ok": False, "error": "confirmation_unknown"}
+            return {"ok": False, "error": "confirmation_unknown", "cause": "Executor timeout after 90s"}
 
         with patch("farmer.core.engine.os.getenv", side_effect=lambda name: "1" if name == "FARMER_LIVE" else None), \
                 patch.object(node_bridge, "run_executor", side_effect=timeout) as execute:
@@ -46,6 +56,10 @@ class SafetyTests(unittest.TestCase):
             restarted = FarmerEngine(self.root, JournalStore(self.root))
             self.assertEqual(restarted.get_task(t.task_id).status, "requires_attention")
             self.assertEqual(restarted.get_task(t.task_id).reconciliation[0]["sig"], "public")
+            cause = restarted.get_task(t.task_id).events[0]
+            self.assertEqual(cause["kind"], "CAUSE")
+            self.assertIn("close_task: ValueError", cause["msg"])
+            self.assertIn("executor: Executor timeout after 90s", cause["msg"])
             with self.assertRaises(ValueError):
                 restarted.close_task(t.task_id)
             with self.assertRaises(KeyError):

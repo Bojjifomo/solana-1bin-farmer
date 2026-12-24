@@ -68,6 +68,16 @@ class AppRuntime:
         self.feed.insert(0, {"ts": int(time.time()), "kind": kind, "msg": msg})
         self.feed = self.feed[:40]
 
+    def note_error(self, where: str, exc: object) -> None:
+        """Keep the cause of a failure visible. The same failure in a row is kept once, with a count."""
+        detail = f"{type(exc).__name__}: {exc}" if isinstance(exc, BaseException) else str(exc)
+        msg = f"{where}: {node_bridge.scrub(detail)}"
+        for row in self.feed:
+            if row["kind"] == "ERROR" and row["msg"] == msg:
+                row.update(ts=int(time.time()), count=row.get("count", 1) + 1)
+                return
+        self.push_feed("ERROR", msg)
+
     def stop(self) -> None:
         self._stop_evt.set()
 
@@ -118,8 +128,8 @@ class AppRuntime:
                             max_consecutive_down_flips=int((cfg.get("farmer") or {}).get("max_consecutive_down_flips", 6)),
                             cfg=cfg,
                         )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self.note_error("auto spawn", exc)
         return result
 
     def poll_active_tasks(self) -> None:
@@ -144,8 +154,8 @@ class AppRuntime:
                                 new_price=cur_price,
                                 cfg=cfg,
                             )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self.note_error(f"price check {tid}", exc)
                 continue
 
             # Live position: read on-chain active bin + position state
@@ -158,8 +168,11 @@ class AppRuntime:
                     try:
                         self.engine.step_task(tid, new_active_bin_id=int(st["activeBinId"]),
                                               new_price=float(st["activePrice"]), cfg=cfg, position=st)
-                    except (RuntimeError, ValueError):
+                    except (RuntimeError, ValueError) as exc:
                         self.push_feed("ATTENTION", f"Review execution for task {tid}")
+                        self.note_error(f"task {tid}", exc)
+                else:
+                    self.note_error(f"position read {tid}", st.get("cause") or st.get("error") or "no answer")
 
     def _loop(self) -> None:
         last_scan = time.time()
@@ -172,8 +185,8 @@ class AppRuntime:
                 if time.time() - last_scan >= scan_sec:
                     self.scan_now(inspect_onchain=(os.environ.get("FARMER_OFFLINE") != "1"))
                     last_scan = time.time()
-            except Exception:
-                pass
+            except Exception as exc:
+                self.note_error("background loop", exc)
             self._stop_evt.wait(poll_sec)
 
 
@@ -505,8 +518,10 @@ def make_handler(runtime: AppRuntime):
 
                 self._send_json({"ok": False, "error": "Endpoint not found"}, 404)
             except (ValueError, KeyError) as exc:
+                runtime.note_error(f"POST {path}", exc)
                 self._send_json({"ok": False, "error": str(exc)}, 400)
             except Exception as exc:
+                runtime.note_error(f"POST {path}", exc)
                 self._send_json({"ok": False, "error": str(exc)}, 500)
 
     return Handler
