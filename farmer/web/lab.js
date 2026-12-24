@@ -39,6 +39,30 @@ function autoLine(c) {
   return `AUTO now follows ${name(leader)} · ${c.switches} switches so far.`;
 }
 
+const holdName = l => (l.max_hold_hours ? `${l.max_hold_hours}h max` : "No limit");
+
+function holdLine(c) {
+  const [base, ...longer] = c.holds;
+  if (!base.cycles && longer.every(l => !l.cycles)) return "No exit yet. All three hold the same position until the first 4-hour exit.";
+  return `Against 4h max: ${longer.map(l => `${holdName(l)} ${signed(l.net_sol - base.net_sol)} SOL`).join(" · ")}.`;
+}
+
+function holdSection(c) {
+  if (!c.holds.length) return "";
+  const row = l => `<tr><td><strong>${holdName(l)}</strong><div class="pool-sub">longest ${l.longest_h.toFixed(1)}h</div></td>
+    <td class="r ${tone(l.net_sol)}"><strong>${signed(l.net_sol)}</strong><div class="pool-sub">${signed((100 * l.net_sol) / c.size_sol, 2)}%</div></td>
+    <td>${spark(l.curve)}</td>
+    <td class="r">${l.fees_sol.toFixed(4)}</td><td class="r">${l.costs_sol.toFixed(4)}</td>
+    <td class="r">${l.wins}/${l.cycles}</td><td class="r">${l.rebalances}</td>
+    <td>${l.side ? `Open ${l.held_h.toFixed(1)}h` : "In SOL"}<div class="pool-sub">${esc(l.last_exit)}${l.excluded ? ` · ${l.excluded} with data gaps` : ""}</div></td></tr>`;
+  return `<div class="lab-hold"><h3>Max hold test <span class="muted mono">${Math.max(0, (Date.now() / 1000 - c.hold_since) / 3600).toFixed(1)}h</span></h3>
+    <p><strong>${holdLine(c)}</strong></p>
+    <p class="muted">Same placement (flip to ask, bin −1) and same timing, so only the hold time differs. Take profit and trailing stop are off here. Stop loss and the down-flip limit still apply.</p>
+    <div class="tablewrap"><table><thead><tr><th>Max hold</th><th class="r">Net SOL<small>if closed now</small></th><th>Trend</th>
+      <th class="r">Fees</th><th class="r">Costs</th><th class="r">Wins<small>closed</small></th><th class="r">Rebalances</th><th>Position<small>last exit</small></th></tr></thead>
+      <tbody>${c.holds.map(row).join("")}</tbody></table></div></div>`;
+}
+
 function coinSection(c) {
   const auto = c.lanes.find(l => l.key === "auto");
   const fixed = c.lanes.filter(l => l.key !== "auto").sort((a, b) => b.net_sol - a.net_sol);
@@ -62,7 +86,8 @@ function coinSection(c) {
     <p class="muted">${economics(c)}</p>
     <div class="tablewrap"><table><thead><tr><th>Variant<small>on out of range</small></th><th class="r">Net SOL<small>if closed now</small></th><th>Trend</th>
       <th class="r">Fees</th><th class="r">Costs</th><th class="r">Wins<small>closed</small></th><th class="r">Rebalances</th><th>Position<small>last exit</small></th></tr></thead>
-      <tbody>${row(auto)}${fixed.map(row).join("")}</tbody></table></div></div>`;
+      <tbody>${row(auto)}${fixed.map(row).join("")}</tbody></table></div>
+    ${holdSection(c)}</div>`;
 }
 
 export function renderLab(data, pools) {
@@ -75,7 +100,7 @@ export function renderLab(data, pools) {
     ${last.error ? `<div class="refusal" role="alert"><b>Coin Lab unavailable</b>${esc(last.error)}</div>` : ""}
     ${last.feed_error && last.coins.length ? `<div class="refusal"><b>Data feed</b>${esc(last.feed_error)}</div>` : ""}
     ${last.coins.map(coinSection).join("") || `<div class="state-box"><h3>Pick a coin to test</h3>
-      <p>Eight placements run side by side on the same live data and re-enter by themselves. After 30 minutes AUTO follows whichever did best over the last hour.</p></div>`}
+      <p>Eight placements run side by side on the same live data and re-enter by themselves. After 30 minutes AUTO follows whichever did best over the last hour. A separate test compares holding for 4 hours, 24 hours and without a limit.</p></div>`}
     ${last.coins.length ? `<p class="muted lab-foot">The top fixed variant is chosen in hindsight, so it always looks better than it is. Judge the idea by AUTO. Lab results do not count toward graduation.</p>` : ""}`;
   for (const b of document.querySelectorAll(".lab-stop")) b.addEventListener("click", () => act("/api/lab/stop", { id: b.dataset.id }, "Closing all paper positions"));
   for (const b of document.querySelectorAll(".lab-remove")) b.addEventListener("click", () => act("/api/lab/remove", { id: b.dataset.id }, "Removed. Closed cycles stay in the paper journal."));

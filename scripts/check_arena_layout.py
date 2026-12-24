@@ -82,6 +82,18 @@ def run_lab(runtime):
     lab.feed = feed
 
 
+def seed_study(runtime):
+    """Fifty finished trials in which calm coins really do better, and one still running."""
+    from farmer.tests.test_model_study import result
+
+    rng, study = random.Random(9), runtime.study
+    study.results = [result(i, rng.gauss(2.5 if i % 2 else -2.5, 3), swing_5m_pct=2.4 if i % 2 else 13.0,
+                            age_h=3.0 if i % 3 else 90.0) for i in range(50)]
+    row = {**runtime.screener.last_rows[0], "pool": "STUDYPOOL"}
+    coin = study.start(row, 1.5, runtime.settings.load(), {"tax_pct": None})
+    coin["features"] = study.results[1]["features"]
+
+
 def verified_depth(pool):
     """An on-chain shaped payload with a wall below the bid and an air pocket at -3."""
     now = time.time()
@@ -205,11 +217,23 @@ def check(browser, base, runtime, width, height, output):
     page.click(f'{nav} [data-view="lab"]')
     page.wait_for_selector("#labRoot table")
     text = page.inner_text("#labRoot")
-    assert page.locator("#labRoot tbody tr").count() == 9
-    for expected in ("AUTO now follows", "Swapping back costs 1.40%", "Transfer tax is unverified", "chosen in hindsight"):
+    assert page.locator("#labRoot tbody tr").count() == 12
+    for expected in ("AUTO now follows", "Swapping back costs 1.40%", "Transfer tax is unverified", "chosen in hindsight",
+                     "Max hold test", "4h max", "24h max", "No limit"):
         assert expected in text, (expected, text)
     assert "PAPER ONLY" in page.inner_text("#view-lab")
     audit("lab")
+    study = page.inner_text("#studyRoot")
+    for expected in ("50 coins finished. Calm coins did better (clear)", "Running now", "Suited the model", "Did not suit it",
+                     "under 7%", "1.5 SOL, one bin under the price"):
+        assert expected in study, (expected, study)
+    page.click("#studyToggle")  # Offline, so it must refuse and say why.
+    page.locator("#toast", has_text="unavailable offline").wait_for()
+    assert len(errors) == 1 and "400" in errors.pop(), errors  # The browser logs the refusal itself.
+    page.click("#studyCopy")
+    page.wait_for_selector("#studyReport:visible")
+    assert "Model Study report" in page.input_value("#studyReport")
+    audit("study")
     page.click(".lab-stop")
     page.wait_for_selector(".lab-remove")
     page.click(".lab-remove")
@@ -225,6 +249,7 @@ def check(browser, base, runtime, width, height, output):
     page.wait_for_selector("#backlogRoot h3")
     page.click("#rehearseBtn")
     page.wait_for_selector("#rehearseBtn:not([disabled])")
+    page.locator("#backlogRoot", has_text="/api/backlog/rehearse").wait_for()
     text = page.inner_text("#backlogRoot")
     for expected in ("Coin Lab button did nothing", "/api/backlog/rehearse", "live scan", "Activity"):
         assert expected in text, (expected, text)
@@ -263,6 +288,7 @@ def main():
             server, runtime = create_server("127.0.0.1", 0, Path(td) / str(width), start_daemon=False)
             seed(runtime)
             run_lab(runtime)
+            seed_study(runtime)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 check(browser, f"http://127.0.0.1:{server.server_port}", runtime, width, height, output)

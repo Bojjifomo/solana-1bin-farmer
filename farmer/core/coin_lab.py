@@ -5,6 +5,10 @@ Each variant re-enters by itself after every exit. The AUTO variant copies which
 best over the recent window, and stays in SOL while none is ahead. AUTO only ever uses the past, so its
 result is honest. The best fixed variant is picked in hindsight, so its result is flattering.
 
+The hold test runs one placement three times with a different max hold. Its lanes share every landing delay
+and have no take profit or trailing stop, so any difference between them comes from the hold time alone.
+AUTO never follows them, because one hour of history cannot judge a hold of days.
+
 Lab cycles are research. They never count toward graduation and never touch FarmerEngine tasks.
 """
 from __future__ import annotations
@@ -40,6 +44,22 @@ VARIANTS: dict[str, dict[str, Any]] = {
     for key, offset, bins in (("1", 1, 1), ("2", 2, 1), ("3", 3, 1), ("wide", 1, 3))
 }
 
+HOLDS: dict[str, dict[str, Any]] = {
+    key: {**VARIANTS["flip-1"], "max_hold_hours": hours, "take_profit_pct": None,
+          "trailing_stop_trigger_pct": None, "trailing_stop_drop_pct": None}
+    for key, hours in (("hold-4", 4.0), ("hold-24", 24.0), ("hold-none", None))
+}
+COMPACT_AT = 400             # Fills kept per open position before the tape is folded.
+
+
+def new_lane() -> dict[str, Any]:
+    return {"cycle": None, "closed_net": 0.0, "cycles": 0, "wins": 0, "rebalances": 0, "swaps": 0, "fees": 0.0,
+            "costs": 0.0, "excluded": 0, "wait_until": 0.0, "curve": [], "last_exit": "", "longest_h": 0.0}
+
+
+def all_lanes(coin: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    return [*coin["lanes"].items(), *coin["holds"].items()]
+
 
 def router_swap_cost(mint: str, tokens: float, decimals: int, price: float) -> float | None:
     """Percent lost selling `tokens` through Jupiter right now, against this pool's price. Read-only."""
@@ -55,9 +75,12 @@ def router_swap_cost(mint: str, tokens: float, decimals: int, price: float) -> f
 
 
 class CoinLab:
+    FILE = "coin_lab.json"
+    MAX_COINS = MAX_COINS
+
     def __init__(self, data_dir: Path, journal: JournalStore, feed: LiveFeed,
                  swap_cost: Callable[..., float | None] = router_swap_cost):
-        self.path = Path(data_dir) / "coin_lab.json"
+        self.path = Path(data_dir) / self.FILE
         self.journal, self.feed, self._swap_cost = journal, feed, swap_cost
         self._lock = threading.RLock()
         self.coins: list[dict[str, Any]] = []
@@ -65,19 +88,38 @@ class CoinLab:
         self._latest: dict[str, Observation] = {}
         self._quotes: dict[str, tuple[float, float | None]] = {}
         try:
-            self.coins = json.loads(self.path.read_text(encoding="utf-8"))["coins"]
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            self.coins = data["coins"]
+            self._restore(data)
             for coin in self.coins:
-                for lane in coin["lanes"].values():
+                if "holds" not in coin:  # Saved before the hold test existed. A running coin starts it now.
+                    coin["holds"] = {k: new_lane() for k in HOLDS} if coin["running"] else {}
+                    coin["hold_since"] = time.time()
+                for _, lane in all_lanes(coin):
                     lane["cycle"] = PaperCycle.from_dict(lane["cycle"]) if lane["cycle"] else None
         except FileNotFoundError:
             pass
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            self.coins, self.error = [], "coin_lab.json is unreadable. Move it away to use the Coin Lab again."
+            self.coins, self.error = [], f"{self.FILE} is unreadable. Move it away to start again."
 
     def _save(self) -> None:
-        coins = [{**c, "lanes": {k: {**lane, "cycle": lane["cycle"].to_dict() if lane["cycle"] else None}
-                                 for k, lane in c["lanes"].items()}} for c in self.coins]
-        atomic_write_text(self.path, json.dumps({"schema": 1, "coins": coins}, allow_nan=False))
+        coins = [{**c, **{group: {k: {**lane, "cycle": lane["cycle"].to_dict() if lane["cycle"] else None}
+                                  for k, lane in c[group].items()} for group in ("lanes", "holds")}} for c in self.coins]
+        atomic_write_text(self.path, json.dumps({"schema": 1, "coins": coins, **self._extra()}, allow_nan=False))
+
+    # ---- what a subclass changes ---------------------------------------
+    def _restore(self, data: dict[str, Any]) -> None:
+        """Read back what `_extra` saved."""
+
+    def _extra(self) -> dict[str, Any]:
+        return {}
+
+    def _new_lanes(self) -> dict[str, dict[str, Any]]:
+        return {"lanes": {k: new_lane() for k in (*VARIANTS, "auto")}, "holds": {k: new_lane() for k in HOLDS}}
+
+    def _params(self, key: str, leader: str | None) -> dict[str, Any] | None:
+        """Placement and exits for one lane. None means it has nothing to follow yet."""
+        return HOLDS.get(key) or VARIANTS.get(key) or (VARIANTS[leader] if leader else None)
 
     # ---- control -------------------------------------------------------
     def start(self, row: dict[str, Any], size_sol: float, cfg: dict[str, Any], rug: dict[str, Any]) -> dict[str, Any]:
@@ -88,8 +130,8 @@ class CoinLab:
                 raise ValueError(self.error)
             if any(c["info"]["pool"] == row["pool"] for c in self.coins):
                 raise ValueError("This pool is already in the lab")
-            if len(self.coins) >= MAX_COINS:
-                raise ValueError(f"The lab holds {MAX_COINS} coins. Remove one first.")
+            if len(self.coins) >= self.MAX_COINS:
+                raise ValueError(f"The lab holds {self.MAX_COINS} coins. Remove one first.")
             limits = {k: v for k, v in control_params(cfg).items() if k not in ("bins", "crowding_drop_pct")}
             # At 1 a bid counts as out of range on entering its bin, before it has filled or earned its fee.
             limits["min_oos_bins"] = max(2, int(limits.get("min_oos_bins") or 1))
@@ -102,9 +144,7 @@ class CoinLab:
                          "tax_pct": rug.get("tax_pct") if rug.get("verified") else None},
                 "limits": limits, "costs": asdict(CostModel.from_config(cfg)), "warnings": warnings,
                 "leader": None, "switches": 0, "sampled_at": 0.0,
-                "lanes": {k: {"cycle": None, "closed_net": 0.0, "cycles": 0, "wins": 0, "rebalances": 0, "swaps": 0,
-                              "fees": 0.0, "costs": 0.0, "excluded": 0, "wait_until": 0.0, "curve": [], "last_exit": ""}
-                          for k in (*VARIANTS, "auto")},
+                **self._new_lanes(), "hold_since": time.time(),
             }
             self.coins.append(coin)
             self._save()
@@ -121,7 +161,7 @@ class CoinLab:
         with self._lock:
             coin = self._coin(coin_id)
             coin["running"] = False
-            for lane in coin["lanes"].values():
+            for _, lane in all_lanes(coin):
                 cycle = lane["cycle"]
                 if cycle and cycle.status == "PENDING_OPEN":
                     lane["cycle"] = None
@@ -145,12 +185,12 @@ class CoinLab:
         base, started = time.time() if now is None else now, time.monotonic()
         cap = int((cfg.get("arena") or {}).get("daily_rpc_call_cap", 50_000))
         with self._lock:
-            coins = [c for c in self.coins if c["running"] or any(x["cycle"] for x in c["lanes"].values())]
+            coins = [c for c in self.coins if c["running"] or any(x["cycle"] for _, x in all_lanes(c))]
         for coin in coins:
             at = base + time.monotonic() - started
             with self._lock:
                 landing = any(x["cycle"] and x["cycle"].pending_leg and at >= x["cycle"].pending_leg["land_ts"]
-                              for x in coin["lanes"].values())
+                              for _, x in all_lanes(coin))
             obs = self.feed.observe(coin["info"], now=at, cap=cap, urgent=landing)
             if obs:
                 obs = replace(obs, swap_cost_pct=self._quote(coin, obs, landing))
@@ -181,29 +221,32 @@ class CoinLab:
     def _step(self, coin: dict[str, Any], obs: Observation) -> None:
         costs = CostModel(**coin["costs"])
         self._pick_leader(coin, obs)
-        for key, lane in coin["lanes"].items():
+        for key, lane in all_lanes(coin):
             cycle = lane["cycle"]
-            choice = coin["leader"] if key == "auto" else key
+            params = self._params(key, coin["leader"])
             if cycle:
-                if key == "auto" and choice:
-                    cycle.params.update(VARIANTS[choice])  # Takes effect at the next placement.
+                if key == "auto" and params:
+                    cycle.params.update(params)  # Takes effect at the next placement.
                 cycle.step(obs, costs)
                 self._after_step(coin, key, lane)
-            elif coin["running"] and choice and obs.verified and obs.ts >= lane["wait_until"]:
+            elif coin["running"] and params is not None and obs.verified and obs.ts >= lane["wait_until"]:
                 cycle = PaperCycle(
                     cycle_id=uuid.uuid4().hex[:12], strategy_id=f"lab:{key}", ledger=costs.label, pool=obs.pool,
                     symbol=coin["info"]["symbol"], token_mint=obs.token_mint, size_sol=coin["size_sol"],
-                    params={**coin["limits"], **VARIANTS[choice]}, opened_at=obs.ts, costs=coin["costs"])
+                    params={**coin["limits"], **params}, opened_at=obs.ts,
+                    costs=coin["costs"], lag_seed=f"{coin['id']}:hold:{lane['cycles']}" if key in HOLDS else "")
                 cycle.schedule("OPEN", obs.ts, costs)
                 lane["cycle"] = cycle
         if obs.ts - coin["sampled_at"] >= SAMPLE_SEC:
             coin["sampled_at"] = obs.ts
-            for lane in coin["lanes"].values():
+            for _, lane in all_lanes(coin):
                 lane["curve"] = [*lane["curve"], [round(obs.ts), round(self._equity(coin, lane), 6)]][-MAX_SAMPLES:]
 
     def _after_step(self, coin: dict[str, Any], key: str, lane: dict[str, Any]) -> None:
         cycle = lane["cycle"]
         if cycle.status in OPEN_STATES:
+            if len(cycle.fills) > COMPACT_AT:
+                cycle.compact_tape()
             return
         lane["cycle"] = None
         if cycle.status != "CLOSED":
@@ -219,6 +262,7 @@ class CoinLab:
         lane["fees"] += flow["gross_fee_sol"]
         lane["costs"] += self._cost(cycle)
         lane["last_exit"] = cycle.close_reason
+        lane["longest_h"] = max(lane.get("longest_h", 0.0), (cycle.closed_at - cycle.opened_at) / 3600)
         lane["excluded"] += "replay_mismatch" in cycle.flags or "observation_gap" in cycle.flags
         if cycle.net_sol < 0:
             lane["wait_until"] = cycle.closed_at + LOSS_COOLDOWN_SEC
@@ -228,7 +272,7 @@ class CoinLab:
         return cycle.tx_sol + cycle.exit_slippage_sol + cycle.tax_sol + cycle.bin_array_rent_sol + cycle.rent_friction_sol
 
     def _expire(self, coin: dict[str, Any], now: float) -> None:
-        for key, lane in coin["lanes"].items():
+        for key, lane in all_lanes(coin):
             cycle = lane["cycle"]
             if not cycle or now - (cycle.last_ts or cycle.opened_at) < LOST_POOL_SEC:
                 continue
@@ -267,28 +311,33 @@ class CoinLab:
             coin["leader"], coin["switches"] = choice, coin["switches"] + bool(choice)
 
     # ---- view ----------------------------------------------------------
+    def _lane_view(self, coin: dict[str, Any], key: str, lane: dict[str, Any], obs: Observation | None,
+                   now: float) -> dict[str, Any]:
+        c = lane["cycle"]
+        is_open = bool(c and c.status == "OPEN")
+        params = self._params(key, coin["leader"]) or {}
+        held = max(0.0, now - c.opened_at) / 3600 if is_open else None
+        return {
+            "key": key, **params, "net_sol": round(self._equity(coin, lane), 6),
+            "closed_net": round(lane["closed_net"], 6), "cycles": lane["cycles"], "wins": lane["wins"],
+            "rebalances": lane["rebalances"] + (c.rebalances if c else 0),
+            "swaps": lane["swaps"] + (c.swaps if c else 0),
+            "fees_sol": round(lane["fees"] + (c.gross_fee_sol if c else 0), 6),
+            "costs_sol": round(lane["costs"] + (self._cost(c) if c else 0), 6),
+            "excluded": lane["excluded"], "last_exit": lane["last_exit"],
+            "held_h": round(held, 2) if is_open else None,
+            "longest_h": round(max(lane.get("longest_h", 0.0), held or 0.0), 2),
+            "side": c.side if is_open else None,
+            "from_active": [b["id"] - obs.active_bin for b in c.bins] if c and obs else [],
+            "curve": lane["curve"][::max(1, len(lane["curve"]) // 60)],
+        }
+
     def view(self, now: float | None = None) -> dict[str, Any]:
         now = time.time() if now is None else now
         with self._lock:
             coins = []
             for coin in self.coins:
                 obs = self._latest.get(coin["id"])
-                lanes = []
-                for key, lane in coin["lanes"].items():
-                    c = lane["cycle"]
-                    params = VARIANTS.get(key) or (VARIANTS[coin["leader"]] if coin["leader"] else {})
-                    lanes.append({
-                        "key": key, **params, "net_sol": round(self._equity(coin, lane), 6),
-                        "closed_net": round(lane["closed_net"], 6), "cycles": lane["cycles"], "wins": lane["wins"],
-                        "rebalances": lane["rebalances"] + (c.rebalances if c else 0),
-                        "swaps": lane["swaps"] + (c.swaps if c else 0),
-                        "fees_sol": round(lane["fees"] + (c.gross_fee_sol if c else 0), 6),
-                        "costs_sol": round(lane["costs"] + (self._cost(c) if c else 0), 6),
-                        "excluded": lane["excluded"], "last_exit": lane["last_exit"],
-                        "side": c.side if c and c.status == "OPEN" else None,
-                        "from_active": [b["id"] - obs.active_bin for b in c.bins] if c and obs else [],
-                        "curve": lane["curve"][::max(1, len(lane["curve"]) // 60)],
-                    })
                 rate = obs.lp_rate(False) if obs else None
                 coins.append({
                     "id": coin["id"], "symbol": coin["info"]["symbol"], "pool": coin["info"]["pool"],
@@ -298,6 +347,8 @@ class CoinLab:
                     "observed_at": obs.ts if obs else None, "bin_step_pct": coin["info"]["bin_step_bps"] / 100,
                     "fee_pct": round(100 * rate, 3) if rate is not None else None,
                     "swap_cost_pct": round(obs.swap_cost_pct, 3) if obs and obs.swap_cost_pct is not None else None,
-                    "lanes": lanes,
+                    "lanes": [self._lane_view(coin, k, lane, obs, now) for k, lane in coin["lanes"].items()],
+                    "holds": [self._lane_view(coin, k, lane, obs, now) for k, lane in coin["holds"].items()],
+                    "hold_since": coin["hold_since"],
                 })
-            return {"coins": coins, "max_coins": MAX_COINS, "error": self.error, "feed_error": self.feed.error}
+            return {"coins": coins, "max_coins": self.MAX_COINS, "error": self.error, "feed_error": self.feed.error}

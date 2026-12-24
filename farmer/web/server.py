@@ -23,6 +23,7 @@ from ..core.backlog import Backlog, CodeWatch, disk_commit
 from ..core.backtester import run_strategy_matrix, stress_tape, validate_tape
 from ..core.engine import FarmerEngine
 from ..core.coin_lab import CoinLab, router_swap_cost
+from ..core.model_study import ModelStudy
 from ..core.journal import JournalStore
 from ..core.paper_arena import LiveFeed, PaperArena
 from ..core.paper_sim import normalize_bins, observation_from_row, quote_price_sol
@@ -168,6 +169,8 @@ class AppRuntime:
             get_pool=watch("meteora.pool", api.get_pool)))
         self.lab = CoinLab(self.data_dir, self.journal, self.arena.feed,  # Shares the RPC budget.
                            swap_cost=watch("jupiter.quote", router_swap_cost))
+        self.study = ModelStudy(self.data_dir, self.journal, self.arena.feed,
+                                swap_cost=watch("jupiter.quote", router_swap_cost))
         self._watch_path = self.data_dir / "watchlist.json"
         self.watchlist: set[str] = self._load_watchlist()
         self.feed: list[dict[str, Any]] = []
@@ -271,6 +274,8 @@ class AppRuntime:
             "Changed settings": self.settings.overlay() if not self.settings.error else f"unreadable: {self.settings.error}",
             "Open tasks": "; ".join(tasks) or "none",
             "Coin Lab": " | ".join(rows) or lab["error"] or "empty",
+            "Model Study": f"{'on' if self.study.enabled else 'off'}, {len(self.study.results)} trials, "
+                           f"{len(self.study.coins)} running, {self.study.discarded} discarded, {self.study.error or 'no error'}",
         }
         return self.backlog.report(context, extra)
 
@@ -505,6 +510,11 @@ class AppRuntime:
             self.lab.tick(self.settings.load())
         except Exception as exc:  # The lab must not stop the arena.
             self._loop_failed("lab", exc)
+        try:
+            live = self.screener.source == "live-meteora"
+            self.study.tick(self.settings.load(), rows=self.screener.last_rows if live else [])
+        except Exception as exc:
+            self._loop_failed("study", exc)
         self.arena_tick()
 
     def start_lab(self, pool: str, size_sol: float) -> dict[str, Any]:
@@ -516,6 +526,13 @@ class AppRuntime:
         coin = self.lab.start(row, size_sol, self.settings.load(), rug)
         self.push_feed("LAB", f"Testing {row['symbol']} on paper at {size_sol} SOL")
         return coin
+
+    def set_study(self, enabled: bool) -> dict[str, Any]:
+        if enabled and os.environ.get("FARMER_OFFLINE") == "1":
+            raise ValueError("The Model Study needs live market data and is unavailable offline")
+        self.study.set_enabled(enabled)
+        self.push_feed("STUDY", "Model Study started on paper" if enabled else "Model Study stopped")
+        return self.study.view()
 
     def arena_tick(self) -> None:
         rows, scanned = self.screener.last_rows, self.screener.last_scan_at
@@ -726,6 +743,14 @@ def make_handler(runtime: AppRuntime):
                 self._send_json({"ok": True, **runtime.lab.view()})
                 return
 
+            if path == "/api/study":
+                self._send_json({"ok": True, **runtime.study.view()})
+                return
+
+            if path == "/api/study/report":
+                self._send_json({"ok": True, "report": runtime.study.report()})
+                return
+
             if path == "/api/screener":
                 self._send_json(
                     {
@@ -824,6 +849,12 @@ def make_handler(runtime: AppRuntime):
                     action = runtime.lab.stop if path.endswith("stop") else runtime.lab.remove
                     action(str(body.get("id") or ""))
                     self._send_json({"ok": True, **runtime.lab.view()})
+                    return
+
+                if path == "/api/study":
+                    if not isinstance(body.get("enabled"), bool):
+                        raise ValueError("enabled must be true or false")
+                    self._send_json({"ok": True, **runtime.set_study(body["enabled"])})
                     return
 
                 if path == "/api/arena/preset":

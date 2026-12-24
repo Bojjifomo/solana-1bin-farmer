@@ -1,7 +1,8 @@
 import { esc, renderDepth } from "./depth.js?v=2";
 import { initArena, renderArena } from "./arena.js?v=2";
-import { initLab, renderLab, startLab } from "./lab.js?v=1";
-import { initBacklog, loadBacklog, renderBacklog, reportClient } from "./backlog.js?v=1";
+import { initLab, renderLab, startLab } from "./lab.js?v=2";
+import { initStudy, renderStudy } from "./study.js?v=1";
+import { initBacklog, loadBacklog, renderBacklog, reportClient } from "./backlog.js?v=2";
 
 const state = {
   view: "radar",
@@ -85,7 +86,7 @@ function switchView(view) {
   for (const sec of $$(".left > section")) sec.hidden = sec.id !== `view-${view}`;
   if (view === "backtest" && !state.backtest) runBacktest();
   if (view === "arena") renderArena();
-  if (view === "lab") renderLab();
+  if (view === "lab") { renderLab(); renderStudy(); }
   if (view === "backlog") renderBacklog();
 }
 
@@ -923,7 +924,7 @@ async function runBacktest() {
 
 async function refreshAll() {
   try {
-    const [st, sc, tk, jn, cfg, wl, fd, ar, lab, backlog] = await Promise.all([
+    const [st, sc, tk, jn, cfg, wl, fd, ar, lab, study, backlog] = await Promise.all([
       apiJson("/api/status"),
       apiJson("/api/screener"),
       apiJson("/api/tasks?all=1"),
@@ -933,6 +934,7 @@ async function refreshAll() {
       apiJson("/api/feed"),
       apiJson("/api/arena").catch(() => state.arena),
       apiJson("/api/lab").catch(() => null),
+      apiJson("/api/study").catch(() => null),
       loadBacklog(),
     ]);
     state.status = st;
@@ -954,6 +956,7 @@ async function refreshAll() {
     renderFarmer();
     renderArena(state.arena);
     renderLab(lab, sc.pools || []);
+    renderStudy(study);
     renderBacklog(backlog, sc.pools || []);
     renderJournal();
     renderFeed();
@@ -1068,6 +1071,7 @@ window.addEventListener("keydown", e => {
 });
 
 initArena({ api: apiJson, notify: toast, refresh: refreshAll });
+initStudy({ api: apiJson, notify: toast, refresh: refreshAll });
 initLab({ api: apiJson, notify: toast, refresh: refreshAll });
 initBacklog({ api: apiJson, notify: toast, refresh: refreshAll, currentView: () => state.view, previousView: () => state.previousView || "" });
 refreshAll();
