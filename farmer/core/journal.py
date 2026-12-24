@@ -16,6 +16,9 @@ from pathlib import Path
 from typing import Any
 
 
+SHADOW_KINDS = ("arena", "lab")
+
+
 class JournalStore:
     def __init__(self, data_dir: Path):
         self.data_dir = Path(data_dir)
@@ -31,7 +34,7 @@ class JournalStore:
             "schema_version": 3,
             **entry,
         }
-        path = self.paper_path if row.get("dry_run") or row.get("kind") == "arena" else self.path
+        path = self.paper_path if row.get("dry_run") or row.get("kind") in SHADOW_KINDS else self.path
         line = json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
         with self._lock, path.open("ab+") as fh:
             if fh.tell():
@@ -66,8 +69,8 @@ class JournalStore:
             return rows
 
     def list_entries(self, limit: int = 200) -> list[dict[str, Any]]:
-        """Farmer task closes, newest first. Arena cycles have their own view."""
-        rows = self._read(self.path) + [r for r in self._read(self.paper_path) if r.get("kind") != "arena"]
+        """Farmer task closes, newest first. Arena and Coin Lab cycles have their own views."""
+        rows = self._read(self.path) + [r for r in self._read(self.paper_path) if r.get("kind") not in SHADOW_KINDS]
         rows = sorted(rows, key=lambda r: r.get("closed_at") or 0)
         rows.reverse()
         return rows[:limit]

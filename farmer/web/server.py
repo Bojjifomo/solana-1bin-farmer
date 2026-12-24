@@ -20,6 +20,7 @@ from .. import __version__
 from ..core import api, node_bridge, notify
 from ..core.backtester import run_strategy_matrix, stress_tape, validate_tape
 from ..core.engine import FarmerEngine
+from ..core.coin_lab import CoinLab
 from ..core.journal import JournalStore
 from ..core.paper_arena import PaperArena
 from ..core.paper_sim import normalize_bins, observation_from_row, quote_price_sol
@@ -152,6 +153,7 @@ class AppRuntime:
         self.share_history: dict[str, deque] = {}
         self._wallet: tuple[float, dict[str, Any]] | None = None
         self.arena = PaperArena(self.data_dir, self.journal)
+        self.lab = CoinLab(self.data_dir, self.journal, self.arena.feed)  # Shares the RPC budget.
         self._watch_path = self.data_dir / "watchlist.json"
         self.watchlist: set[str] = self._load_watchlist()
         self.feed: list[dict[str, Any]] = []
@@ -368,7 +370,24 @@ class AppRuntime:
                        "screener", "scan_interval_sec", 45, 15)
 
     def _arena_loop(self) -> None:
-        self._run_loop("arena", self.arena_tick, "arena", "poll_sec", 10, 5)
+        self._run_loop("arena", self.paper_tick, "arena", "poll_sec", 10, 5)
+
+    def paper_tick(self) -> None:
+        try:
+            self.lab.tick(self.settings.load())
+        except Exception as exc:  # The lab must not stop the arena.
+            self._loop_failed("lab", exc)
+        self.arena_tick()
+
+    def start_lab(self, pool: str, size_sol: float) -> dict[str, Any]:
+        row = next((r for r in self.screener.last_rows if r["pool"] == pool), None)
+        if os.environ.get("FARMER_OFFLINE") == "1" or not row or row.get("sample") or self.screener.source != "live-meteora":
+            raise ValueError("The Coin Lab needs a pool from a live scan")
+        rug = ({"verified": True, "tax_pct": row["tax_pct"]} if row.get("tax_verified")
+               else api.rugcheck_summary(row["token_mint"]))
+        coin = self.lab.start(row, size_sol, self.settings.load(), rug)
+        self.push_feed("LAB", f"Testing {row['symbol']} on paper at {size_sol} SOL")
+        return coin
 
     def arena_tick(self) -> None:
         rows, scanned = self.screener.last_rows, self.screener.last_scan_at
@@ -526,6 +545,10 @@ def make_handler(runtime: AppRuntime):
                                  "strategy": runtime.strategy_view()})
                 return
 
+            if path == "/api/lab":
+                self._send_json({"ok": True, **runtime.lab.view()})
+                return
+
             if path == "/api/screener":
                 self._send_json(
                     {
@@ -594,6 +617,17 @@ def make_handler(runtime: AppRuntime):
                 body = self._read_json()
                 if path == "/api/arena/start" or path == "/api/arena/stop":
                     self._send_json({"ok": True, **runtime.set_arena(path.endswith("start"))})
+                    return
+
+                if path == "/api/lab/start":
+                    coin = runtime.start_lab(str(body.get("pool") or ""), float(body.get("size_sol") or 0.5))
+                    self._send_json({"ok": True, "id": coin["id"]}, 201)
+                    return
+
+                if path in ("/api/lab/stop", "/api/lab/remove"):
+                    action = runtime.lab.stop if path.endswith("stop") else runtime.lab.remove
+                    action(str(body.get("id") or ""))
+                    self._send_json({"ok": True, **runtime.lab.view()})
                     return
 
                 if path == "/api/arena/preset":
