@@ -1,6 +1,7 @@
 import { esc, renderDepth } from "./depth.js?v=2";
 import { initArena, renderArena } from "./arena.js?v=2";
 import { initLab, renderLab, startLab } from "./lab.js?v=1";
+import { initBacklog, loadBacklog, renderBacklog, reportClient } from "./backlog.js?v=1";
 
 const state = {
   view: "radar",
@@ -63,6 +64,10 @@ async function apiJson(path, opts = {}) {
   const res = await fetch(path, {
     headers: { "Content-Type": "application/json" },
     ...opts,
+  }).catch(err => {
+    reportClient(`Server unreachable: ${err.message}`, path);
+    err.reported = true;
+    throw err;
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
@@ -70,6 +75,7 @@ async function apiJson(path, opts = {}) {
 }
 
 function switchView(view) {
+  if (view !== state.view) state.previousView = state.view;
   state.view = view;
   $("#detailPane").hidden = view !== "radar";
   $(".workspace").classList.toggle("single", view !== "radar");
@@ -80,6 +86,7 @@ function switchView(view) {
   if (view === "backtest" && !state.backtest) runBacktest();
   if (view === "arena") renderArena();
   if (view === "lab") renderLab();
+  if (view === "backlog") renderBacklog();
 }
 
 function setMode(mode) {
@@ -916,7 +923,7 @@ async function runBacktest() {
 
 async function refreshAll() {
   try {
-    const [st, sc, tk, jn, cfg, wl, fd, ar, lab] = await Promise.all([
+    const [st, sc, tk, jn, cfg, wl, fd, ar, lab, backlog] = await Promise.all([
       apiJson("/api/status"),
       apiJson("/api/screener"),
       apiJson("/api/tasks?all=1"),
@@ -926,6 +933,7 @@ async function refreshAll() {
       apiJson("/api/feed"),
       apiJson("/api/arena").catch(() => state.arena),
       apiJson("/api/lab").catch(() => null),
+      loadBacklog(),
     ]);
     state.status = st;
     state.screener = sc;
@@ -946,10 +954,12 @@ async function refreshAll() {
     renderFarmer();
     renderArena(state.arena);
     renderLab(lab, sc.pools || []);
+    renderBacklog(backlog, sc.pools || []);
     renderJournal();
     renderFeed();
     hydrateSettings();
   } catch (e) {
+    if (!e.reported) reportClient(`Refresh failed: ${e.message}`, String(e.stack || "").split("\n")[1] || "");
     state.loading = false;
     state.error = e.message;
     renderRadar();
@@ -982,6 +992,7 @@ $("#qSearch").addEventListener("input", renderRadar);
 $("#minRatioFilter").addEventListener("change", renderRadar);
 $("#showClosed").addEventListener("change", renderFarmer);
 $("#btnQuickScan").addEventListener("click", runScan);
+$("#btnBacklog").addEventListener("click", () => switchView("backlog"));
 $("#btnFeed").addEventListener("click", () => $("#actPanel").classList.toggle("hidden"));
 $("#closeFeedBtn").addEventListener("click", () => $("#actPanel").classList.add("hidden"));
 $("#btnSettings").addEventListener("click", () => $("#settingsModal").showModal());
@@ -1052,10 +1063,12 @@ window.addEventListener("keydown", e => {
   if (e.key === "4") switchView("journal");
   if (e.key === "5") switchView("arena");
   if (e.key === "6") switchView("lab");
+  if (e.key === "7") switchView("backlog");
   if (e.key === "Escape") $("#actPanel").classList.add("hidden");
 });
 
 initArena({ api: apiJson, notify: toast, refresh: refreshAll });
 initLab({ api: apiJson, notify: toast, refresh: refreshAll });
+initBacklog({ api: apiJson, notify: toast, refresh: refreshAll, currentView: () => state.view, previousView: () => state.previousView || "" });
 refreshAll();
 setInterval(() => { if (!document.hidden) refreshAll(); }, 10000);
