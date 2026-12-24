@@ -39,6 +39,12 @@
   --blue-bg: rgba(56, 189, 248, 0.12);
   --blue-border: rgba(56, 189, 248, 0.42);
 
+  /* Arena series (validated for color-vision deficiency on --surface-1; D is the dashed control) */
+  --series-a: #3987e5;
+  --series-b: #d95926;
+  --series-c: #199e70;
+  --series-d: #a5b5cd;
+
   /* Primary Execution Button */
   --primary: #10b981;
   --primary-hover: #28cf99;

@@ -13,10 +13,45 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from farmer.web.server import create_server
 
 
+# Touch targets, overflow and text contrast. Shared with check_arena_layout.py.
+AUDIT_JS = """() => {
+  const failures = [];
+  for (const node of document.querySelectorAll("button, input, select, a.btn, .workspace, .right, .bar, .top, dialog")) {
+    const rect = node.getBoundingClientRect();
+    if (!rect.width || !rect.height) continue;
+    if (node.matches("button, input, select, a.btn") && (rect.width < 44 || rect.height < 44))
+      failures.push([node.outerHTML.slice(0,80), rect.width, rect.height]);
+    if (!node.closest(".tablewrap") && (rect.right > innerWidth+1 || rect.left < -1))
+      failures.push(["overflow", node.className, rect.left, rect.right]);
+  }
+  // WCAG relative luminance after alpha composition across ancestor surfaces.
+  const rgba = color => color.match(/[0-9.]+/g).map(Number);
+  const blend = (bg, fg) => bg.map((v,i) => v+(fg[i]-v)*(fg[3] ?? 1));
+  const luminance = rgb => rgb.reduce((total, c, i) => {
+    const v = c/255;
+    return total + [0.2126,0.7152,0.0722][i]*(v<=.04045 ? v/12.92 : ((v+.055)/1.055)**2.4);
+  },0);
+  for (const el of document.querySelectorAll("body *")) {
+    if (!el.getClientRects().length || el.disabled || el.closest("svg")) continue;
+    if (!el.matches("input,select") && !Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim())) continue;
+    const layers = [];
+    for(let parent=el;parent;parent=parent.parentElement) layers.unshift(rgba(getComputedStyle(parent).backgroundColor));
+    const bg = layers.reduce(blend,[255,255,255]);
+    const fg = blend(bg,rgba(getComputedStyle(el).color));
+    const lo = Math.min(luminance(bg),luminance(fg));
+    const hi = Math.max(luminance(bg),luminance(fg));
+    if ((hi+.05)/(lo+.05) < 4.5) failures.push(["contrast",el.tagName,el.className,(hi+.05)/(lo+.05)]);
+  }
+  if (document.documentElement.scrollWidth > innerWidth) failures.push("page overflow");
+  return failures;
+}"""
+
+
 def check_page(browser, base, width, height, output):
     page = browser.new_page(viewport={"width": width, "height": height}, service_workers="block")
     errors = []
     page.on("pageerror", lambda exc: errors.append(str(exc)))
+    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
 
     def intercept(route):
         if urlsplit(route.request.url).netloc != urlsplit(base).netloc:
@@ -32,37 +67,7 @@ def check_page(browser, base, width, height, output):
     mobile = width < 640
 
     def layout():
-        issues = page.evaluate("""() => {
-          const failures = [];
-          for (const node of document.querySelectorAll("button, input, select, a.btn, .workspace, .right, .bar, .top, dialog")) {
-            const rect = node.getBoundingClientRect();
-            if (!rect.width || !rect.height) continue;
-            if (node.matches("button, input, select, a.btn") && (rect.width < 44 || rect.height < 44))
-              failures.push([node.outerHTML.slice(0,80), rect.width, rect.height]);
-            if (!node.closest(".tablewrap") && (rect.right > innerWidth+1 || rect.left < -1))
-              failures.push(["overflow", node.className, rect.left, rect.right]);
-          }
-          // WCAG relative luminance after alpha composition across ancestor surfaces.
-          const rgba = color => color.match(/[0-9.]+/g).map(Number);
-          const blend = (bg, fg) => bg.map((v,i) => v+(fg[i]-v)*(fg[3] ?? 1));
-          const luminance = rgb => rgb.reduce((total, c, i) => {
-            const v = c/255;
-            return total + [0.2126,0.7152,0.0722][i]*(v<=.04045 ? v/12.92 : ((v+.055)/1.055)**2.4);
-          },0);
-          for (const el of document.querySelectorAll("body *")) {
-            if (!el.getClientRects().length || el.disabled || el.closest("svg")) continue;
-            if (!el.matches("input,select") && !Array.from(el.childNodes).some(n => n.nodeType === 3 && n.textContent.trim())) continue;
-            const layers = [];
-            for(let parent=el;parent;parent=parent.parentElement) layers.unshift(rgba(getComputedStyle(parent).backgroundColor));
-            const bg = layers.reduce(blend,[255,255,255]);
-            const fg = blend(bg,rgba(getComputedStyle(el).color));
-            const lo = Math.min(luminance(bg),luminance(fg));
-            const hi = Math.max(luminance(bg),luminance(fg));
-            if ((hi+.05)/(lo+.05) < 4.5) failures.push(["contrast",el.tagName,el.className,(hi+.05)/(lo+.05)]);
-          }
-          if (document.documentElement.scrollWidth > innerWidth) failures.push("page overflow");
-          return failures;
-        }""")
+        issues = page.evaluate(AUDIT_JS)
         assert not issues, issues
         assert not errors, errors
 
@@ -94,8 +99,10 @@ def check_page(browser, base, width, height, output):
     for view in ("journal", "backtest", "radar"):
         page.click(f'{nav} [data-view="{view}"]')
         if view == "backtest":
-            page.click("#stressTest")
-            page.wait_for_selector("#stressOutput:not(:empty)")
+            with page.expect_response(lambda r: r.request.method == "POST") as stress:
+                page.click("#stressTest")
+            assert stress.value.status == 200, (stress.value.url, stress.value.status)
+            page.locator("#stressOutput", has_text="P95 DD").wait_for()
         layout()
     page.close()
     print(f"PASS {width}x{height} radar, text contrast, settings, paper lifecycle, navigation, stress and same-origin requests")

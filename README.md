@@ -8,7 +8,8 @@ Built on proven Meteora SDK patterns from `Bojjifomo/LP-Terminal`, redesigned sp
 - **Zero-Swap Ping-Pong Rebalancer**: Never swaps during farming. Opens single-sided SOL below active price (`BID_SOL`), flips converted Token above active price (`ASK_TOKEN`) on downward crossing, and flips back to `BID_SOL` on upward bounce. Jupiter swap runs only on final `Close` (optional).
 - **Dual-Side Fee Stacking (Auto-Compound)**: Every rebalance automatically stacks accrued SOL fees (+ queued `+ SOL` top-ups) into the next `BID_SOL` position and Token fees into the next `ASK_TOKEN` position.
 - **Risk Guardrails**: Anti-whipsaw confirmation delay (`rebalance_delay_sec`), Take Profit, Stop Loss, Trailing Stop (`TSL drop% after trigger%`), Max Consecutive Down-Flips circuit breaker, and default `Dry-Run / Paper Mode`.
-- **Journal & Telegram Alerts**: Closed tasks log True Net PnL, stacked fees, and tx costs to `data/journal.jsonl` with CSV export and optional Telegram sniper alerts.
+- **Paper Arena & Strategy Lock**: Four presets trade the same live pools on paper with diluted fees, delayed landings and itemised costs. A preset has to pass a two-stage gate before it can be locked without a written override.
+- **Journal & Telegram Alerts**: Closed tasks log True Net PnL, stacked fees, and tx costs to `data/journal.jsonl` (live) or `data/paper_journal.jsonl` (paper) with CSV export and optional Telegram sniper alerts.
 
 ---
 
@@ -44,7 +45,79 @@ Keep `~0.042 SOL` per open task for Meteora position rent (returned on Close) pl
 FARMER_OFFLINE=1 python3 -m unittest discover -s farmer/tests -v
 node --check farmer/executor/farmer_tx.mjs
 node --check farmer/web/app.js
+FARMER_OFFLINE=1 python3 scripts/check_layout.py        # needs Playwright + Chromium
+FARMER_OFFLINE=1 python3 scripts/check_arena_layout.py
 ```
+
+## Coin Lab
+
+Pick any coin from a live scan, set a size and press **Test this coin**. Everything is on paper.
+
+- Eight placements run at once on the same data: 1, 2 or 3 bins below the active bin, or 3 bins wide,
+  each with two answers to going out of range. **Flip to ask** offers the token one bin up and pays no
+  swap. **Swap to SOL** sells the token and reopens the bid under the new price.
+- Every variant re-enters by itself, after 10 minutes in SOL if it just closed at a loss.
+- **AUTO** starts after 30 minutes and copies whichever variant gained most over the last hour. It holds
+  SOL when none gained. It never sees the future, so judge a coin by AUTO, not by the top row.
+- A position is out of range only once price has left its bin, which is `min_oos_bins: 2` in the farmer
+  settings. At 1, the farmer already moves when price enters the bin, before the full fee is earned.
+- Swaps are charged at a live Jupiter quote. Without one, they pay this pool's own fee plus depth.
+- TP, SL, trailing stop, max hold and the down-flip limit come from your farmer settings when you start.
+- Hand-picked coins may fail the safety checks. The lab then warns but still runs.
+- The lab shares the arena's RPC budget. One coin with the arena stopped gets the most frequent data.
+
+Lab results never count toward graduation. The live executor has no swap-and-re-enter mode.
+
+## Paper Arena
+
+The arena is off until you press **Start arena**. It needs live market data, the executor's
+`npm install` and a `SOLANA_RPC_URL` for on-chain depth. It never signs or sends anything, and
+its cycles do not appear in `/api/tasks`.
+
+| Preset | Entry | Exit |
+|---|---|---|
+| A Strict Wall | ratio >= 1.8x, support wall >= 1.5x, no air pocket | TP 20, SL -10, 6s delay |
+| B Conservative | ratio >= 1.8x | TP 12, SL -6, 15s delay |
+| C Crowding Exit | same as A | A, plus exit when bin share falls 35% |
+| D Control | asymmetrical filter only | your current farmer settings, or a custom edit |
+
+How a paper cycle is priced:
+
+- Fees come only from observed composition changes and full bin crossings, diluted by the depth
+  already in the bin. Trades between two observations are shown as "not credited".
+- Unknown fee or protocol share earns zero and excludes the cycle. Excluding over 20% blocks graduation.
+- Every leg lands 6 to 12 seconds later at the price observed then.
+- Exits pay this pool's own effective fee plus the walk through observed SOL bins.
+- The parallel 1.5x ledger uses 1.5x costs, the full 12s delay and the base fee only.
+- Each closed cycle is rebuilt by `replay_tape`. A mismatch excludes it. Fills are kept under
+  `data/paper_fills/` and can be replayed from the command line.
+
+Graduation:
+
+1. **Qualified**: 20+ cycles on 5+ tokens, positive net, positive net without the best token and
+   without the best cycle, profit factor >= 1.25, drawdown <= 10% of bankroll.
+2. **Confirmed**: 30 new cycles on 10+ tokens the preset never traded before, same checks plus a
+   token-block bootstrap p <= 0.10. It is evaluated once. Failing it means **Rejected**.
+
+Changing params, size or cost settings starts a new version with zero cycles. Locking writes
+`data/locked_strategy.json`, prefills new task forms and nothing else. It never changes
+`dry_run`. Locking before Confirmed needs a written reason, which is stored with the lock.
+
+Paper results can still differ from live ones. Deposits by other LPs can look like trading flow,
+and RPC gaps hide some movement. A confirmed preset is evidence, not a guarantee.
+
+`arena.daily_rpc_call_cap` (default 50000) paces on-chain reads over the UTC day. Between them the
+arena uses Meteora's price feed and never invents depth.
+
+## Network access
+
+The dashboard answers this machine and Tailscale (`100.64.0.0/10`) only. Other clients get 403.
+
+- `FARMER_ALLOWED_CLIENTS=192.168.1.0/24` adds networks, for example a phone on home Wi-Fi.
+- `FARMER_ALLOWED_HOSTS=farm.lan` adds hostnames. IP addresses, `localhost`, `*.local` and `*.ts.net` already work.
+
+If `data/settings.json` is damaged, the app keeps polling open tasks with safe defaults, turns
+auto-spawn and the arena off, and refuses live opens until you reset settings. The damaged file is kept.
 
 ## Safety and research workflow
 
@@ -64,7 +137,9 @@ Install the executor dependencies per Quick Start for read-only depth. In the lo
 settings overlay (`data/settings.json` by default), merge `{"recorder":{"enabled":true}}`.
 Leave live mode off. Run `python3 -m farmer web --host 127.0.0.1` with access to the market
 APIs and RPC. Offline mode always disables recording. Sample 3–7 days before reviewing
-coverage and missingness. Daily files use UTC under `data/tape/`. The recorder samples at
+coverage and missingness. Daily files use UTC under `data/tape/`. Files older than
+`recorder.retention_days` (14) or beyond `recorder.max_mb` (4096) are deleted, oldest first.
+Copy anything you want to keep. The recorder samples at
 scan cadence, so markouts use the first later scan at or beyond each horizon with actual
 elapsed seconds. Pending labels are in memory and expire on restart. Bins may be missing
 outside the inspected cohort. Scan times describe receipt of API data, not exchange latency.

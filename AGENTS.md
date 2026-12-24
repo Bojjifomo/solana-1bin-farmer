@@ -6,5 +6,8 @@
 3. **Verify Before Shipping**:
    - `FARMER_OFFLINE=1 python3 -m unittest discover -s farmer/tests -v`
    - `node --check farmer/executor/rpc.mjs farmer/executor/keys.mjs farmer/executor/swap.mjs farmer/executor/farmer_tx.mjs`
-   - `node --check farmer/web/app.js`
+   - `for f in farmer/web/*.js; do node --check "$f"; done`
+   - `FARMER_OFFLINE=1 python3 scripts/check_layout.py` and `scripts/check_arena_layout.py` for UI changes
 4. **UI Craft & Anti-Slop**: Keep semantic tokens in `farmer/web/tokens.css`, `tabular-nums` on all numeric columns, zero nested cards, and destructive buttons strictly styled with `.btn-danger` (never `.btn-primary`).
+5. **Paper Is Not Live**: Arena and Coin Lab code must never call a signing action, create a `FarmerEngine` task or change `dry_run`. Unknown fee, depth or tax data earns nothing and never passes a gate. See `CODEBASE_MAP.md`.
+6. **`GET /api/tasks`** stays in-memory, lock-free and RPC-free. AGY Office polls it.

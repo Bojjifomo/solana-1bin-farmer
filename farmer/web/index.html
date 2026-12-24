@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta name="theme-color" content="#080b10" />
   <title>Solana 1-Bin Farmer · Meteora DLMM</title>
-  <link rel="stylesheet" href="/tokens.css?v=3" />
-  <link rel="stylesheet" href="/style.css?v=8" />
+  <link rel="stylesheet" href="/tokens.css?v=4" />
+  <link rel="stylesheet" href="/style.css?v=10" />
 </head>
 <body>
   <header class="top">
@@ -14,6 +14,8 @@
     <nav class="topnav" role="tablist" aria-label="Primary views">
       <button type="button" class="tab" role="tab" data-view="radar" aria-selected="true">Radar</button>
       <button type="button" class="tab" role="tab" data-view="farmer" aria-selected="false">Farmer <span class="tab-count" id="taskCount">0</span></button>
+      <button type="button" class="tab" role="tab" data-view="lab" aria-selected="false">Coin Lab</button>
+      <button type="button" class="tab" role="tab" data-view="arena" aria-selected="false">Arena <span class="tab-count" id="arenaCount">0</span></button>
       <button type="button" class="tab" role="tab" data-view="backtest" aria-selected="false">Backtest</button>
       <button type="button" class="tab" role="tab" data-view="journal" aria-selected="false">Journal</button>
     </nav>
@@ -89,11 +91,59 @@
         <div id="farmerRoot"></div>
       </section>
 
+      <!-- VIEW 6: COIN LAB -->
+      <section id="view-lab" hidden>
+        <form class="bar" id="labForm">
+          <span class="title">COIN LAB</span>
+          <span class="chip paper">PAPER ONLY</span>
+          <span class="muted" id="labNote"></span>
+          <span class="spacer"></span>
+          <select class="select" id="labPool" aria-label="Coin to test" required></select>
+          <label class="check-lbl">SOL <input class="input lab-size" id="labSize" type="number" step="any" min="0.01" max="100" value="0.5" required /></label>
+          <button type="submit" class="btn btn-primary">Test this coin</button>
+        </form>
+        <div id="labRoot"></div>
+      </section>
+
+      <!-- VIEW 5: PAPER ARENA -->
+      <section id="view-arena" hidden>
+        <div class="bar">
+          <span class="title">GRADUATION SCORECARD</span>
+          <span class="chip paper">PAPER ARENA</span>
+          <span class="muted" id="arenaNote" role="status">Loading…</span>
+          <span class="spacer"></span>
+          <span class="muted mono" id="arenaRpc"></span>
+          <div class="seg" id="ledgerSeg" role="group" aria-label="Cost ledger">
+            <button type="button" data-l="1.0" class="on" aria-pressed="true">1.0× Base</button>
+            <button type="button" data-l="1.5" aria-pressed="false">1.5× Stress</button>
+          </div>
+          <button type="button" class="btn btn-primary" id="arenaToggle">Start arena</button>
+        </div>
+        <div id="arenaRoot"></div>
+        <details class="adv-box">
+          <summary>Customize preset D <span class="muted">Saving starts a new version with zero cycles</span></summary>
+          <form id="controlForm">
+            <div class="arena-fields">
+              <div class="field"><label for="p_take_profit_pct">Take profit (%)</label><input class="input" id="p_take_profit_pct" type="number" step="any" min="0" /></div>
+              <div class="field"><label for="p_stop_loss_pct">Stop loss (%)</label><input class="input" id="p_stop_loss_pct" type="number" step="any" max="0" /></div>
+              <div class="field"><label for="p_rebalance_delay_sec">Rebalance delay (s)</label><input class="input" id="p_rebalance_delay_sec" type="number" min="0" max="600" required /></div>
+              <div class="field"><label for="p_max_hold_hours">Max hold (h)</label><input class="input" id="p_max_hold_hours" type="number" step="any" min="0.1" max="72" required /></div>
+              <div class="field"><label for="p_crowding_drop_pct">Exit when share falls (%)</label><input class="input" id="p_crowding_drop_pct" type="number" step="any" min="1" max="99" /></div>
+              <div class="field"><label for="p_min_effective_ratio">Min fee / bin step</label><input class="input" id="p_min_effective_ratio" type="number" step="any" min="0" /></div>
+              <div class="field"><label for="p_min_wall_ratio">Min support wall (×)</label><input class="input" id="p_min_wall_ratio" type="number" step="any" min="0" /></div>
+            </div>
+            <button type="submit" class="btn">Save new version</button>
+            <button type="button" class="btn" id="controlReset">Follow my settings</button>
+          </form>
+        </details>
+      </section>
+
       <!-- VIEW 3: BACKTEST LAB -->
       <section id="view-backtest" hidden>
         <div class="bar">
           <span class="title">OPEN / EXIT BACKTEST LAB</span>
-          <span class="muted">Synthetic Gaussian paths · illustrative fees and price moves only</span>
+          <span class="badge badge-CAREFUL">NOT EVIDENCE</span>
+          <span class="muted">Synthetic paths with illustrative fees. Results here never count toward graduation.</span>
         </div>
         <div class="bt-wrap">
           <form class="bt-controls" id="btForm">
@@ -161,6 +211,8 @@
   <nav class="bottomnav" aria-label="Mobile navigation">
     <button type="button" data-view="radar" class="on">Radar</button>
     <button type="button" data-view="farmer">Farmer</button>
+    <button type="button" data-view="lab">Lab</button>
+    <button type="button" data-view="arena">Arena</button>
     <button type="button" data-view="backtest">Backtest</button>
     <button type="button" data-view="journal">Journal</button>
   </nav>
@@ -215,7 +267,27 @@
     </form>
   </dialog>
 
+  <!-- STRATEGY LOCK -->
+  <dialog class="modal" id="lockModal" aria-labelledby="lockTitle">
+    <form id="lockForm">
+      <div class="modal-head"><h2 id="lockTitle">Lock strategy</h2></div>
+      <div class="modal-body">
+        <ul class="rs" id="lockFacts"></ul>
+        <p>Locking saves these exact settings and prefills new task forms. It does not turn on live trading or send a transaction.</p>
+        <div class="field" id="lockOverride">
+          <label for="lockReason">This preset is not confirmed. Why lock it anyway? (kept in the lock record)</label>
+          <input class="input" id="lockReason" minlength="10" maxlength="500" autocomplete="off" />
+        </div>
+        <label class="check-lbl"><input type="checkbox" id="lockConfirm" required /> I reviewed the scorecard and want to lock it</label>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" id="lockCancel">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="lockSubmit">Lock strategy</button>
+      </div>
+    </form>
+  </dialog>
+
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script type="module" src="/app.js?v=9"></script>
+  <script type="module" src="/app.js?v=11"></script>
 </body>
 </html>
