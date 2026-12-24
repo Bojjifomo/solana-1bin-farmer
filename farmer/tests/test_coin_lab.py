@@ -1,6 +1,7 @@
 """Coin Lab: placements, swap-on-OOR, automatic re-entry and the AUTO variant (fake feed, offline)."""
 from __future__ import annotations
 
+import json
 import os
 import random
 import tempfile
@@ -12,7 +13,7 @@ from farmer.core import coin_lab
 from farmer.core.backtester import replay_tape
 from farmer.core.coin_lab import VARIANTS, CoinLab, router_swap_cost
 from farmer.core.journal import JournalStore
-from farmer.core.paper_sim import CostModel, detect_oor
+from farmer.core.paper_sim import CostModel, PaperCycle, detect_oor
 from farmer.core.settings import SettingsStore
 from farmer.tests.test_arena_web import WebCase
 from farmer.tests.test_paper_arena import FakeFeed, row
@@ -52,6 +53,28 @@ class TestSwapMode(unittest.TestCase):
                 cycle = walk(seed, CostModel(), **kw)
             self.assertGreater(cycle.swaps, 0)
             self.assertAlmostEqual(replay_tape(cycle.fills)["cycles"][0]["net_sol"], cycle.net_sol, delta=1e-8)
+
+
+class TestCompaction(unittest.TestCase):
+    def test_folded_tapes_replay_to_the_same_result(self):
+        real = PaperCycle.step
+
+        def folding(cycle, *args):
+            action = real(cycle, *args)
+            if len(cycle.fills) > 7:
+                cycle.compact_tape()
+            return action
+
+        for seed in range(30):
+            for mode in ("flip", "swap"):
+                kw = {"tax": (0.0, 3.0)[seed % 2], "swap_cost_pct": 1.2}
+                with mock.patch.dict("farmer.tests.test_paper_sim.PARAMS", oor_mode=mode):
+                    plain = walk(seed, CostModel(), **kw)
+                    with mock.patch.object(PaperCycle, "step", folding):
+                        folded = walk(seed, CostModel(), **kw)
+                self.assertLess(len(folded.fills), len(plain.fills))
+                self.assertEqual(folded.net_sol, plain.net_sol)
+                self.assertAlmostEqual(replay_tape(folded.fills)["cycles"][0]["net_sol"], plain.net_sol, delta=1e-8)
 
 
 class LabCase(unittest.TestCase):
@@ -162,6 +185,61 @@ class TestLab(LabCase):
         self.assertFalse([k for k, v in coin["lanes"].items() if v["cycle"]])
         self.lab.remove(coin["id"])
         self.assertEqual(self.lab.view()["coins"], [])
+
+    def test_hold_lanes_match_until_the_first_time_exit(self):
+        self.cfg["farmer"]["default_limits"].update(take_profit_pct=0.01, stop_loss_pct=-90)
+        self.enterContext(mock.patch.object(self.lab, "_save"))  # Saving is covered elsewhere and slow here.
+        self.enterContext(mock.patch.object(coin_lab, "COMPACT_AT", 10))
+        coin = self.start()
+        path, ticks = (0, 0, 0, -1, -2, -2, -2, -1, 0, 1), 0
+
+        def run(hours, dt=120):
+            nonlocal ticks
+            for _ in range(int(hours * 3600 / dt)):
+                ticks += 1
+                self.tick(path[ticks // 12 % len(path)], dt)
+
+        run(3.9)
+        first, second, third = (coin["holds"][k] for k in ("hold-4", "hold-24", "hold-none"))
+        same = lambda lane: {**lane["cycle"].to_dict(), "cycle_id": "", "strategy_id": "", "params": {},
+                             "fills": len(lane["cycle"].fills)}
+        self.assertGreaterEqual(first["cycle"].rebalances, 2)
+        self.assertEqual(same(first), same(second))
+        self.assertEqual(same(first), same(third))
+        self.assertEqual([first["cycles"], coin["lanes"]["flip-1"]["cycles"] > 0], [0, True])  # TP is off here only.
+        run(0.5)
+        self.assertEqual([x["cycles"] for x in (first, second, third)], [1, 0, 0])
+        self.assertIn("Max hold", first["last_exit"])
+        run(21)
+        self.assertEqual([second["cycles"], third["cycles"]], [1, 0])
+        run(30)
+        self.assertEqual(third["cycles"], 0)
+        self.assertLessEqual(len(third["cycle"].fills), coin_lab.COMPACT_AT + 5)
+        view = self.lab.view(self.now)["coins"][0]
+        self.assertGreater(view["holds"][2]["held_h"], 50)
+        self.assertAlmostEqual(view["holds"][0]["longest_h"], 4.0, delta=0.2)
+        self.lab.stop(coin["id"])
+        self.tick(0, 60)
+        self.tick(0, 60)
+        self.assertEqual(third["cycles"], 1)
+        rows = [r for r in self.lab.journal._read(self.lab.journal.paper_path) if r.get("variant") == "hold-none"]
+        self.assertEqual([("replay_mismatch" in r["flags"], r["close_reason"]) for r in rows], [(False, "Lab stopped")])
+
+    def test_a_coin_saved_before_the_hold_test_gains_it(self):
+        self.start()
+        self.tick()
+        saved = json.loads(self.lab.path.read_text())
+        for key in ("holds", "hold_since"):
+            del saved["coins"][0][key]
+        self.lab.path.write_text(json.dumps(saved))
+        self.lab = self.make()
+        self.assertIsNone(self.lab.error)
+        self.assertEqual(set(self.lab.coins[0]["holds"]), set(coin_lab.HOLDS))
+        self.tick()
+        self.assertTrue(all(x["cycle"] for x in self.lab.coins[0]["holds"].values()))
+        saved["coins"][0]["running"] = False
+        self.lab.path.write_text(json.dumps(saved))
+        self.assertEqual(self.make().view()["coins"][0]["holds"], [])
 
     def test_limits_and_warnings(self):
         for size in (0, -1, float("nan"), 1000):

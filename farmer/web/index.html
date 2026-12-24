@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#080b10" />
   <title>Solana 1-Bin Farmer · Meteora DLMM</title>
   <link rel="stylesheet" href="/tokens.css?v=4" />
-  <link rel="stylesheet" href="/style.css?v=11" />
+  <link rel="stylesheet" href="/style.css?v=12" />
 </head>
 <body>
   <header class="top">
@@ -124,6 +124,16 @@
 
       <!-- VIEW 6: COIN LAB -->
       <section id="view-lab" hidden>
+        <div class="bar">
+          <span class="title">MODEL STUDY</span>
+          <span class="chip paper">PAPER ONLY</span>
+          <span class="muted" id="studyNote"></span>
+          <span class="spacer"></span>
+          <button type="button" class="btn" id="studyCopy">Copy study report</button>
+          <button type="button" class="btn btn-primary" id="studyToggle">Start study</button>
+        </div>
+        <textarea class="input" id="studyReport" rows="6" readonly hidden aria-label="Study report"></textarea>
+        <div id="studyRoot" class="arena-section"></div>
         <form class="bar" id="labForm">
           <span class="title">COIN LAB</span>
           <span class="chip paper">PAPER ONLY</span>
@@ -319,6 +329,6 @@
   </dialog>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script type="module" src="/app.js?v=12"></script>
+  <script type="module" src="/app.js?v=13"></script>
 </body>
 </html>

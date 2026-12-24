@@ -294,6 +294,7 @@ class PaperCycle:
     opened_at: float
     entry: dict[str, Any] = field(default_factory=dict)
     costs: dict[str, Any] = field(default_factory=dict)  # Frozen at entry, so settings edits cannot rewrite it.
+    lag_seed: str = ""  # Cycles sharing a seed land at the same moments, so only their rules differ.
 
     status: str = "PENDING_OPEN"  # PENDING_OPEN | OPEN | CLOSED | ABANDONED
     side: str = "BID_SOL"
@@ -348,7 +349,7 @@ class PaperCycle:
             self.flags.append(name)
 
     def schedule(self, action: str, now: float, costs: CostModel, reason: str = "") -> None:
-        delay = costs.lag(f"{self.cycle_id}:{self.ledger}:{self.legs}")
+        delay = costs.lag(f"{self.lag_seed or self.cycle_id}:{self.ledger}:{self.legs}")
         self.pending_leg = {"action": action, "land_ts": now + delay, "reason": reason, "asked_at": now}
 
     def _spend(self, costs: CostModel, signatures: int, priority: float) -> None:
@@ -382,6 +383,29 @@ class PaperCycle:
             variable_fee_sol=fee * (1 - base_share) / share, gas_sol=due.get("gas_sol", 0.0),
             priority_sol=due.get("priority_sol", 0.0), slippage_sol=slippage, tax_sol=tax,
             rent_paid_sol=due.get("rent_paid_sol", 0.0), rent_refund_sol=refund, terminal=terminal))
+
+    def compact_tape(self) -> None:
+        """Fold the tape into one opening fill with the same tokens, cash and costs.
+
+        A position held for days would otherwise grow its saved state without limit. `replay_tape`
+        rebuilds the same net PnL from the result. Call it between observations only.
+        """
+        if self.status != "OPEN" or len(self.fills) < 2:
+            return
+        cash = tokens = 0.0
+        for f in self.fills:
+            share = f["owned_supply"] / f["bin_supply"]
+            signed = f["volume_token"] * share * (1 if f["side"] == "buy" else -1)
+            cash += share * (f["base_fee_sol"] + f["variable_fee_sol"]) - signed * f["bin_price"]
+            tokens += signed
+        last = self.fills[-1]
+        tokens = max(tokens, 1e-12)
+        income = cash + tokens * last["bin_price"]
+        total = {k: sum(f[k] for f in self.fills)
+                 for k in ("gas_sol", "priority_sol", "slippage_sol", "tax_sol", "rent_paid_sol", "rent_refund_sol")}
+        total["slippage_sol"] += max(0.0, -income)
+        self.fills = [{**last, **total, "side": "buy", "volume_token": tokens, "bin_supply": 1.0, "owned_supply": 1.0,
+                       "base_fee_sol": max(0.0, income), "variable_fee_sol": 0.0, "sequence": 0}]
 
     # ---- lifecycle -----------------------------------------------------
     def step(self, obs: Observation, costs: CostModel) -> str:

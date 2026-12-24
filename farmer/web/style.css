@@ -865,8 +865,11 @@ output.plan-preview { display: block; }
 .arena-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 0 10px; }
 
 /* ================= COIN LAB ================= */
+#studyRoot h3 { margin: 16px 0 8px; }
+#studyReport { margin: 10px 14px; width: calc(100% - 28px); }
 .lab-size { width: 90px; }
 .lab-foot { padding: 0 14px 14px; }
+.lab-hold { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 14px; }
 .lab-spark { display: block; }
 .lab-spark polyline { fill: none; stroke: var(--accent); stroke-width: 1.5; }
 .lab-spark line { stroke: var(--line-strong); }

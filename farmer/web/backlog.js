@@ -79,23 +79,27 @@ function hydratePools(pools) {
 async function copyReport() {
   try {
     const { report } = await api("/api/backlog/report");
-    const box = $("#reportText");
     $("#reportBox").hidden = false;
-    box.value = report;
-    // The Clipboard API is missing on plain http, which is how a phone reaches this over Tailscale.
-    let copied = false;
-    if (navigator.clipboard && window.isSecureContext) {
-      copied = await navigator.clipboard.writeText(report).then(() => true, () => false);
-    }
-    if (!copied) {
-      box.focus();
-      box.setSelectionRange(0, report.length);
-      copied = document.execCommand("copy");
-    }
-    notify(copied ? "Report copied. Paste it into the chat with Claude." : "Select the text below and copy it.");
+    await copyText(report, $("#reportText"));
   } catch (err) {
     notify(err.message);
   }
+}
+
+/** Copy `report`, and leave it selected in `box` when the browser refuses. */
+export async function copyText(report, box) {
+  box.value = report;
+  // The Clipboard API is missing on plain http, which is how a phone reaches this over Tailscale.
+  let copied = false;
+  if (navigator.clipboard && window.isSecureContext) {
+    copied = await navigator.clipboard.writeText(report).then(() => true, () => false);
+  }
+  if (!copied) {
+    box.focus();
+    box.setSelectionRange(0, report.length);
+    copied = document.execCommand("copy");
+  }
+  notify(copied ? "Report copied. Paste it into the chat with Claude." : "Select the text below and copy it.");
 }
 
 export function initBacklog(tools) {

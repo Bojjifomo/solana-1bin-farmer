@@ -65,6 +65,22 @@ It needs a public address that holds SOL. It does not test landing, rebalancing 
 
 A red bar appears when the server still runs older code than the files on disk.
 
+## Model Study
+
+In the Coin Lab view, press **Start study** once. It then runs day and night on paper, also after a restart.
+
+- It copies the median of two public 1-bin wallets: 1.5 SOL, one bin under the price, follows the price
+  without swapping, no time limit. A -10% stop loss and the down-flip limit apply. Settings do not change it.
+- It picks coins by itself, three at a time, at random. Half are calm (average 5-minute swing under 7% and
+  under 5% moved in the last hour), half are not. In the wallets' history, calm coins did better. This tests it.
+- Every coin is judged 4 hours after entry. One that is ahead runs on for up to 24 hours, shown apart.
+- Expect up to 18 coins a day. Judge after 40. A trait counts as **clear** only when it is very unlikely to be luck.
+- Trials cut short by a restart longer than 15 minutes are thrown away.
+- Most new coins are Token-2022, whose transfer tax cannot be verified. They are tested and marked, but this bot
+  refuses them live. Coins with a known transfer tax are skipped.
+- It shares the RPC budget with the Coin Lab and the arena, so leave those off for the cleanest data.
+- **Copy study report** gives the full result to paste into the chat.
+
 ## Coin Lab
 
 Pick any coin from a live scan, set a size and press **Test this coin**. Everything is on paper.
@@ -80,6 +96,10 @@ Pick any coin from a live scan, set a size and press **Test this coin**. Everyth
 - Swaps are charged at a live Jupiter quote. Without one, they pay this pool's own fee plus depth.
 - TP, SL, trailing stop, max hold and the down-flip limit come from your farmer settings when you start.
 - Hand-picked coins may fail the safety checks. The lab then warns but still runs.
+- **Max hold test:** the same one-bin flip placement runs three more times, closed after 4 hours, after
+  24 hours, or never by time. The three share every landing delay and have no take profit or trailing stop,
+  so only the hold time differs. Stop loss and the down-flip limit still close them. AUTO ignores these lanes.
+  They cost no extra RPC calls. Let a coin run for more than a day, and compare several coins.
 - The lab shares the arena's RPC budget. One coin with the arena stopped gets the most frequent data.
 
 Lab results never count toward graduation. The live executor has no swap-and-re-enter mode.

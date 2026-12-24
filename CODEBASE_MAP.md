@@ -24,7 +24,8 @@ Node executor (read-only inspect) -> core/node_bridge.py ----^              |
 | `paper_arena.py` | Presets A to D, shared pools, both ledgers, RPC pacing (`LiveFeed`), persistence, scorecard snapshot |
 | `backlog.py` | Today-only log of actions, errors, timings and notes. Redaction and the pasteable report |
 | `rehearsal.py` | Live open path with `--dry-run`: checks, unsigned simulation, exit quote |
-| `coin_lab.py` | One user-picked coin, eight placements plus the walk-forward AUTO variant, Jupiter read-only quotes |
+| `model_study.py` | The wallets' median model on self-picked coins around the clock, 4-hour comparison by entry traits |
+| `coin_lab.py` | One user-picked coin, eight placements plus the walk-forward AUTO variant and the paired max-hold test, Jupiter read-only quotes |
 | `strategy_lock.py` | `graduate()` verdict from journal rows, bootstrap, `StrategyLock` file, `entry_blocks()` |
 | `screener.py`, `math1bin.py`, `ta.py` | Asymmetrical filter, fail-closed bans and tax checks, sizing math |
 | `backtester.py` | Synthetic lab and `replay_tape`, the independent accounting check |
@@ -40,6 +41,7 @@ Node executor (read-only inspect) -> core/node_bridge.py ----^              |
 | `app.js` | State, refresh loop, Radar, launch form, Farmer, Backtest, Journal, settings |
 | `arena.js` | Scorecard, equity and cost charts, checklist, lock dialog, preset D form |
 | `backlog.js` | Notes, errors, timings, report copy, rehearsal form, browser error capture |
+| `study.js` | Model Study controls, pattern table, suited and unsuited coins |
 | `lab.js` | Coin Lab picker, variant table, swap economics line |
 | `depth.js` | Per-bin histogram and shared `esc()` |
 | `tokens.css`, `style.css` | Obsidian Pro tokens and components |
@@ -58,7 +60,7 @@ CSP is `default-src 'self'`. Inline scripts and `style=""` attributes are blocke
 
 ## Runtime files (`data/`, never committed)
 
-`farmer_tasks.json`, `intents/`, `journal.jsonl`, `paper_journal.jsonl`, `paper_arena.json`, `coin_lab.json`, `backlog.json`, `paper_fills/`,
+`farmer_tasks.json`, `intents/`, `journal.jsonl`, `paper_journal.jsonl`, `paper_arena.json`, `coin_lab.json`, `model_study.json`, `backlog.json`, `paper_fills/`,
 `locked_strategy.json`, `settings.json`, `watchlist.json`, `tape/`
 
 ## Conventions that are easy to break
