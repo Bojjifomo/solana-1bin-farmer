@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#080b10" />
   <title>Solana 1-Bin Farmer · Meteora DLMM</title>
   <link rel="stylesheet" href="/tokens.css?v=4" />
-  <link rel="stylesheet" href="/style.css?v=10" />
+  <link rel="stylesheet" href="/style.css?v=11" />
 </head>
 <body>
   <header class="top">
@@ -24,6 +24,7 @@
     <div class="stat">fee <b class="pos" id="stFees">0.000</b></div>
     <div class="stat">pnl <b id="stPnl">+0.000</b></div>
     <div class="spacer"></div>
+    <button type="button" class="chip" id="btnBacklog" title="Today's errors, notes and activity">Backlog <span class="tab-count" id="backlogCount">0</span></button>
     <button type="button" class="chip" id="btnFeed" title="Live activity feed">Feed</button>
     <button type="button" class="chip" id="btnSettings" title="Screener & Farmer settings">⚙</button>
     <span class="chip paper" id="modeChip">DRY-RUN</span>
@@ -36,6 +37,7 @@
     <button type="button" class="btn" id="btnQuickScan">Scan Now</button>
   </div>
 
+  <div class="stale-bar" id="staleBar" role="alert" hidden><b>Restart the server</b>It is still running older code than this page, so new buttons will fail. On the Mac: <span class="mono">launchctl kickstart -k gui/$(id -u)/com.bojjifomo.solana-1bin-farmer</span></div>
   <section id="attention" aria-label="Transaction reconciliation" role="alert" hidden></section>
 
   <main class="workspace">
@@ -89,6 +91,35 @@
           </label>
         </div>
         <div id="farmerRoot"></div>
+      </section>
+
+      <!-- VIEW 7: BACKLOG -->
+      <section id="view-backlog" hidden>
+        <div class="bar">
+          <span class="title">BACKLOG</span>
+          <span class="muted">Today only. Deleted at midnight.</span>
+          <span class="spacer"></span>
+          <button type="button" class="btn btn-primary" id="copyReport">Copy report for Claude</button>
+        </div>
+        <div class="arena-section" id="reportBox" hidden>
+          <label for="reportText">Report</label>
+          <textarea class="input backlog-text" id="reportText" rows="8" readonly></textarea>
+        </div>
+        <form class="arena-section" id="noteForm">
+          <label for="noteText">What went wrong, or what should be better?</label>
+          <textarea class="input backlog-text" id="noteText" rows="3" maxlength="2000" required></textarea>
+          <button type="submit" class="btn">Save note</button>
+        </form>
+        <form class="arena-section" id="rehearseForm">
+          <div class="arena-title"><h2>Live rehearsal</h2><span class="muted">Builds the real transaction and has the chain simulate it. Never signs, never sends.</span></div>
+          <div class="backlog-row">
+            <select class="select" id="rehearsePool" aria-label="Pool to rehearse" required></select>
+            <label class="check-lbl">SOL <input class="input lab-size" id="rehearseSize" type="number" step="any" min="0.01" max="100" value="0.5" required /></label>
+            <input class="input" id="rehearseOwner" placeholder="Public wallet address (optional)" aria-label="Public wallet address, optional" autocomplete="off" />
+            <button type="submit" class="btn" id="rehearseBtn">Rehearse live open</button>
+          </div>
+        </form>
+        <div id="backlogRoot"></div>
       </section>
 
       <!-- VIEW 6: COIN LAB -->
@@ -288,6 +319,6 @@
   </dialog>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script type="module" src="/app.js?v=11"></script>
+  <script type="module" src="/app.js?v=12"></script>
 </body>
 </html>

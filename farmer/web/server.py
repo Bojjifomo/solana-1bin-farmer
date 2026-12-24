@@ -6,6 +6,7 @@ import json
 import math
 import mimetypes
 import os
+import platform
 import re
 import threading
 import time
@@ -18,12 +19,14 @@ from typing import Any
 
 from .. import __version__
 from ..core import api, node_bridge, notify
+from ..core.backlog import Backlog, CodeWatch, disk_commit
 from ..core.backtester import run_strategy_matrix, stress_tape, validate_tape
 from ..core.engine import FarmerEngine
-from ..core.coin_lab import CoinLab
+from ..core.coin_lab import CoinLab, router_swap_cost
 from ..core.journal import JournalStore
-from ..core.paper_arena import PaperArena
+from ..core.paper_arena import LiveFeed, PaperArena
 from ..core.paper_sim import normalize_bins, observation_from_row, quote_price_sol
+from ..core.rehearsal import rehearse
 from ..core.screener import ActiveBinScreener
 from ..core.settings import SettingsStore, atomic_write_text
 from ..core.strategy_lock import entry_blocks
@@ -33,6 +36,8 @@ MAX_BODY_BYTES = 1_000_000
 DEPTH_TTL_SEC = 10.0
 DEPTH_RADIUS = 8  # The executor clamps its radius here.
 POOL_ID = re.compile(r"[A-Za-z0-9]{1,64}")
+LOOPS = (("positions", "farmer", "poll_interval_sec", 4), ("scan", "screener", "scan_interval_sec", 45),
+         ("arena", "arena", "poll_sec", 10))
 STATIC_TYPES = {".html", ".css", ".js", ".svg", ".png", ".ico"}
 
 # This machine and Tailscale (CGNAT range and its IPv6 prefix). Extend with FARMER_ALLOWED_CLIENTS.
@@ -140,10 +145,15 @@ class AppRuntime:
     def __init__(self, data_dir: Path, start_daemon: bool = True):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.backlog = Backlog(self.data_dir)
+        self.code = CodeWatch()
         self.settings = SettingsStore(self.data_dir)
         self.journal = JournalStore(self.data_dir)
         self.engine = FarmerEngine(self.data_dir, self.journal)
         self.screener = ActiveBinScreener(self.data_dir)
+        self.engine.on_live_call = self._live_call
+        self._seen_events = self._event_keys()
+        self._rehearsal_lock = threading.Lock()
         self._scan_lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -152,8 +162,12 @@ class AppRuntime:
         self.depth_cache = DepthCache()
         self.share_history: dict[str, deque] = {}
         self._wallet: tuple[float, dict[str, Any]] | None = None
-        self.arena = PaperArena(self.data_dir, self.journal)
-        self.lab = CoinLab(self.data_dir, self.journal, self.arena.feed)  # Shares the RPC budget.
+        watch = self.backlog.watch
+        self.arena = PaperArena(self.data_dir, self.journal, LiveFeed(
+            inspect=watch("chain.read", lambda pool: node_bridge.inspect_active_bin(pool, radius=5)),
+            get_pool=watch("meteora.pool", api.get_pool)))
+        self.lab = CoinLab(self.data_dir, self.journal, self.arena.feed,  # Shares the RPC budget.
+                           swap_cost=watch("jupiter.quote", router_swap_cost))
         self._watch_path = self.data_dir / "watchlist.json"
         self.watchlist: set[str] = self._load_watchlist()
         self.feed: list[dict[str, Any]] = []
@@ -188,9 +202,97 @@ class AppRuntime:
     def push_feed(self, kind: str, msg: str) -> None:
         with self._state_lock:
             self.feed = [{"ts": int(time.time()), "kind": kind, "msg": msg}, *self.feed][:40]
+        if kind == "ATTENTION":
+            self.backlog.issue("app", msg)
+        else:
+            self.backlog.action(kind, msg)
+
+    def _live_call(self, action: str, ms: float, result: Any) -> None:
+        ok = isinstance(result, dict) and result.get("ok") is True
+        self.backlog.step(f"live.{action}", ms, ok=ok)
+        if not ok:
+            self.backlog.issue(f"live.{action}", (result.get("error") if isinstance(result, dict) else "") or "No answer")
+
+    def _event_keys(self) -> dict[tuple, dict[str, Any]]:
+        return {(t["task_id"], e["ts"], e["kind"], e["msg"]): t
+                for t in self.engine.task_snapshot(include_closed=True) for e in reversed(t["events"])}
+
+    def log_task_events(self) -> None:
+        """Copy new task events into the backlog."""
+        keys = self._event_keys()
+        for key in [k for k in keys if k not in self._seen_events]:
+            task, (_, _, kind, msg) = keys[key], key
+            line = f"{'paper' if task['dry_run'] else 'LIVE'} {task['symbol']} {task['task_id']}: {msg}"
+            if kind in ("ATTENTION", "PREFLIGHT"):
+                self.backlog.issue(f"task.{kind.lower()}", line)
+            else:
+                self.backlog.action(kind, line)
+        self._seen_events = keys
+
+    def stalled_loops(self) -> list[str]:
+        """Only loops that have run at least once can be called stalled."""
+        cfg, out = self.settings.load(), []
+        for name, section, key, default in LOOPS:
+            last = (self.backlog.steps.get(f"loop.{name}") or {}).get("last")
+            every = max(5.0, float((cfg.get(section) or {}).get(key, default)))
+            since = time.time() - max(last or 0, self.code.started_at)
+            if self._threads and last and since > 5 * every + 60:
+                out.append(f"The {name} loop has not finished a run for {since / 60:.0f} minutes.")
+        return out
+
+    def backlog_view(self) -> dict[str, Any]:
+        self.log_task_events()
+        view = self.backlog.view()
+        return {**view, "findings": [*self.stalled_loops(), *view["findings"]], "stale_code": self.code.stale()}
+
+    def backlog_report(self) -> str:
+        self.log_task_events()
+        exec_ok, exec_msg = node_bridge.executor_ready()
+        lab, up = self.lab.view(), (time.time() - self.code.started_at) / 3600
+        rows = [f"{c['symbol']} {'running' if c['running'] else 'stopped'} {(time.time() - c['started_at']) / 3600:.1f}h, "
+                f"fee {c['fee_pct']}%, swap {c['swap_cost_pct']}%, leader {c['leader']}: "
+                + ", ".join(f"{x['key']} {x['net_sol']:+.4f} ({x['cycles']} closed, {x['excluded']} gaps)" for x in c["lanes"])
+                for c in lab["coins"]]
+        tasks = [f"{t['symbol']} {t['task_id']} {'paper' if t['dry_run'] else 'LIVE'} {t['status']} {t['side']} "
+                 f"net {t['pnl_sol']:+.4f} {t['last_error']}".strip()
+                 for t in self.engine.task_snapshot(include_closed=False)]
+        extra = self.stalled_loops()
+        if self.code.stale():
+            extra.insert(0, "The server is running older code than the files on disk. Restart it before anything else.")
+        context = {
+            "Version": f"{__version__}, commit running {self.code.commit}, commit on disk {disk_commit()}, up {up:.1f}h",
+            "System": f"Python {platform.python_version()}, {platform.system()} {platform.machine()}",
+            "Executor": exec_msg if not exec_ok else "ready",
+            "Mode": f"offline {os.environ.get('FARMER_OFFLINE') == '1'}, FARMER_LIVE {os.environ.get('FARMER_LIVE') == '1'}, "
+                    f"own RPC {bool(os.environ.get('SOLANA_RPC_URL') or os.environ.get('HELIUS_API_KEY'))}",
+            "Radar": f"{self.screener.source}, {len(self.screener.last_rows)} pools, scanned "
+                     f"{time.time() - (self.screener.last_scan_at or time.time()):.0f}s ago, error {self.screener.last_error}",
+            "RPC today": f"{self.arena.feed.usage.get('calls', 0)} of {self.arena.feed.usage.get('cap', '?')} calls, {self.arena.feed.error or 'no feed error'}",
+            "Changed settings": self.settings.overlay() if not self.settings.error else f"unreadable: {self.settings.error}",
+            "Open tasks": "; ".join(tasks) or "none",
+            "Coin Lab": " | ".join(rows) or lab["error"] or "empty",
+        }
+        return self.backlog.report(context, extra)
+
+    def rehearse(self, pool: str, size_sol: float, owner: str) -> dict[str, Any]:
+        row = next((r for r in self.screener.last_rows if r["pool"] == pool), None)
+        if not row or row.get("sample"):
+            raise ValueError("The rehearsal needs a pool from a live scan")
+        if not self._rehearsal_lock.acquire(blocking=False):
+            raise ValueError("A rehearsal is already running")
+        try:
+            result = rehearse(row, size_sol, self.settings.load(), owner)
+        finally:
+            self._rehearsal_lock.release()
+        for step in result["steps"]:
+            if step["status"] == "fail":
+                self.backlog.issue("rehearsal", f"{step['name']}: {step['detail']}")
+        self.backlog.set_rehearsal(result)
+        return self.backlog.rehearsal
 
     def stop(self) -> None:
         self._stop_evt.set()
+        self.backlog.flush()
 
     def scan_now(self, inspect_onchain: bool = False) -> dict[str, Any]:
         with self._scan_lock:
@@ -199,6 +301,8 @@ class AppRuntime:
     def _scan(self, inspect_onchain):
         cfg = self.settings.load()
         result = self.screener.scan(cfg, inspect_onchain=inspect_onchain)
+        if self.screener.last_error:
+            self.backlog.issue("scan", self.screener.last_error)
 
         self._remember_depth(result["pools"], float((cfg.get("farmer") or {}).get("default_start_sol", 0.5)))
         for row in result["pools"]:
@@ -275,7 +379,7 @@ class AppRuntime:
         cached = self._wallet
         if cached and time.monotonic() - cached[0] < 30:
             return cached[1]
-        value = node_bridge.wallet_status()
+        value = self.backlog.timed("chain.wallet", node_bridge.wallet_status)
         self._wallet = (time.monotonic(), value)
         return value
 
@@ -287,7 +391,7 @@ class AppRuntime:
             from ..core import ta as ta_mod
 
             exec_ok, _ = node_bridge.executor_ready()
-            chain = node_bridge.inspect_active_bin(pool, radius=DEPTH_RADIUS) if exec_ok else {}
+            chain = self.backlog.timed("chain.read", node_bridge.inspect_active_bin, pool, radius=DEPTH_RADIUS) if exec_ok else {}
             return {"chain": chain if isinstance(chain, dict) and chain.get("ok") else {}, "ta": ta_mod.analyze_pool(pool)}
 
         found, cached = ({"chain": {}, "ta": {}}, False) if offline else self.depth_cache.get(pool, load)
@@ -336,7 +440,7 @@ class AppRuntime:
 
             # Live position: read on-chain active bin + position state
             if not offline and row.get("position_pubkey"):
-                st = node_bridge.run_executor([
+                st = self.backlog.timed("chain.position", node_bridge.run_executor, [
                     "--action", "position_state", "--pool", row["pool"],
                     "--position", row["position_pubkey"],
                 ], timeout=20)
@@ -348,6 +452,7 @@ class AppRuntime:
                         self.push_feed("ATTENTION", f"Review execution for task {tid}")
 
     def _loop_failed(self, name: str, exc: Exception) -> None:
+        self.backlog.failure(f"loop.{name}", exc)
         self.loop_errors[name] = {"ts": int(time.time()), "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
 
     def _run_loop(self, name: str, work, section: str, key: str, default: float, minimum: float) -> None:
@@ -355,13 +460,23 @@ class AppRuntime:
             wait = default
             try:
                 wait = max(minimum, float((self.settings.load().get(section) or {}).get(key, default)))
-                work()
+                started = time.monotonic()
+                try:
+                    work()
+                finally:
+                    self.backlog.step(f"loop.{name}", 1000 * (time.monotonic() - started))
             except Exception as exc:  # A background loop must survive any single failure.
                 self._loop_failed(name, exc)
             self._stop_evt.wait(wait)
 
     def _position_loop(self) -> None:
-        self._run_loop("positions", self.poll_active_tasks, "farmer", "poll_interval_sec", 4, 2)
+        def work() -> None:
+            try:
+                self.poll_active_tasks()
+            finally:
+                self.log_task_events()
+
+        self._run_loop("positions", work, "farmer", "poll_interval_sec", 4, 2)
 
     def _scan_loop(self) -> None:
         # Startup already scanned once.
@@ -424,6 +539,7 @@ def make_handler(runtime: AppRuntime):
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 30  # Drop idle or trickling connections.
+        _started, _body, _logged = 0.0, None, False
 
         def _allowed(self) -> bool:
             if not client_allowed(self.client_address[0], networks):
@@ -442,6 +558,7 @@ def make_handler(runtime: AppRuntime):
                 text = json.dumps(payload, ensure_ascii=False, allow_nan=False)
             except ValueError:
                 text = json.dumps(json_safe(payload), ensure_ascii=False, allow_nan=False)
+            self._record(status, str(payload.get("error") or "") if isinstance(payload, dict) else "")
             body = text.encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -482,7 +599,44 @@ def make_handler(runtime: AppRuntime):
                 raise BadRequest("Request body is not valid JSON") from exc
             if len(raw) != length or not isinstance(data, dict):
                 raise BadRequest("Request body must be a JSON object")
+            self._body = data
             return data
+
+        def _recorded(self, handle) -> None:
+            self._started = time.monotonic()
+            try:
+                handle()
+            except (BrokenPipeError, ConnectionResetError, TimeoutError):
+                pass  # The browser left.
+            except Exception as exc:
+                self._crashed(exc)
+
+        def _crashed(self, exc: Exception) -> None:
+            runtime.backlog.failure(urllib.parse.urlparse(self.path).path, exc)
+            self._logged = True
+            self._send_json({"ok": False, "error": str(exc) or type(exc).__name__}, 500)
+
+        def _record(self, status: int, error: str) -> None:
+            """Called just before an API answer leaves, so the next backlog read already includes it."""
+            path = urllib.parse.urlparse(self.path).path
+            if not path.startswith("/api/") or status == 403:
+                return
+            ms = 1000 * (time.monotonic() - self._started)
+            route = re.sub(r"^/api/(tasks|pool)/[^/]+/", r"/api/\1/*/", path)
+            if status != 404:
+                runtime.backlog.step(f"{self.command} {route}", ms, ok=status < 500)
+            sent = {k: v for k, v in (self._body or {}).items() if k not in ("events", "owner")}
+            if status >= 400 and not self._logged:
+                runtime.backlog.issue(f"{self.command} {path}", f"{status} {error}",
+                                      level="error" if status >= 500 or status == 404 else "warn", detail=sent or "")
+            elif self.command == "POST" and not path.startswith("/api/backlog"):
+                runtime.backlog.action("USER", f"{path} {json.dumps(sent, default=str)} ({ms:.0f}ms)")
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._recorded(self._get)
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._recorded(self._post)
 
         def _serve_static(self, rel: str) -> None:
             rel = "index.html" if rel in ("", "/") else rel.lstrip("/")
@@ -505,7 +659,7 @@ def make_handler(runtime: AppRuntime):
             self.end_headers()
             self.wfile.write(data)
 
-        def do_GET(self) -> None:  # noqa: N802
+        def _get(self) -> None:
             if not self._allowed():
                 return
             parsed = urllib.parse.urlparse(self.path)
@@ -543,6 +697,14 @@ def make_handler(runtime: AppRuntime):
             if path == "/api/arena":
                 self._send_json({"ok": True, **runtime.arena.snapshot(runtime.settings.load()),
                                  "strategy": runtime.strategy_view()})
+                return
+
+            if path == "/api/backlog":
+                self._send_json({"ok": True, **runtime.backlog_view()})
+                return
+
+            if path == "/api/backlog/report":
+                self._send_json({"ok": True, "day": runtime.backlog.day, "report": runtime.backlog_report()})
                 return
 
             if path == "/api/lab":
@@ -604,7 +766,7 @@ def make_handler(runtime: AppRuntime):
 
             self._serve_static(path)
 
-        def do_POST(self) -> None:  # noqa: N802
+        def _post(self) -> None:
             if not self._allowed():
                 return
             parsed = urllib.parse.urlparse(self.path)
@@ -617,6 +779,25 @@ def make_handler(runtime: AppRuntime):
                 body = self._read_json()
                 if path == "/api/arena/start" or path == "/api/arena/stop":
                     self._send_json({"ok": True, **runtime.set_arena(path.endswith("start"))})
+                    return
+
+                if path == "/api/backlog/note":
+                    self._send_json({"ok": True, "note": runtime.backlog.note(str(body.get("text") or ""), str(body.get("view") or ""))}, 201)
+                    return
+
+                if path == "/api/backlog/client":
+                    items = body.get("items")
+                    for item in (items if isinstance(items, list) else [])[:20]:
+                        if isinstance(item, dict):
+                            runtime.backlog.issue("browser", str(item.get("msg") or "")[:500],
+                                                  detail=str(item.get("detail") or "")[:500])
+                    self._send_json({"ok": True})
+                    return
+
+                if path == "/api/backlog/rehearse":
+                    result = runtime.rehearse(str(body.get("pool") or ""), float(body.get("size_sol") or 0.5),
+                                              str(body.get("owner") or "").strip())
+                    self._send_json({"ok": True, "rehearsal": result})
                     return
 
                 if path == "/api/lab/start":
@@ -828,8 +1009,10 @@ def make_handler(runtime: AppRuntime):
                 self._send_json({"ok": False, "error": str(exc)}, exc.status)
             except (ValueError, KeyError, TypeError, OverflowError) as exc:
                 self._send_json({"ok": False, "error": str(exc)}, 400)
+            except (BrokenPipeError, ConnectionResetError):
+                raise
             except Exception as exc:
-                self._send_json({"ok": False, "error": str(exc)}, 500)
+                self._crashed(exc)
 
     return Handler
 

@@ -873,6 +873,19 @@ output.plan-preview { display: block; }
 #labFromRadar { margin-top: 8px; }
 #labPool { max-width: 100%; }
 
+/* ================= BACKLOG ================= */
+.backlog-text { display: block; width: 100%; margin: 6px 0 8px; padding: 10px; height: auto; resize: vertical; font-family: inherit; }
+.backlog-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.backlog-row #rehearseOwner { flex: 1 1 220px; min-width: 0; }
+.backlog-row .select { max-width: 100%; }
+.backlog-list { margin: 0; padding-left: 18px; }
+.backlog-list li { margin: 4px 0; overflow-wrap: anywhere; }
+#view-backlog td.wrap { white-space: normal; overflow-wrap: anywhere; min-width: 220px; }
+#view-backlog h3 { margin: 14px 0 4px; font-size: 13px; }
+.stale-bar { padding: 10px 14px; border-bottom: 1px solid var(--red-border); background: var(--red-bg); color: #fecaca; }
+.stale-bar b { display: block; }
+.stale-bar .mono { overflow-wrap: anywhere; }
+
 /* ================= BACKTEST LAB ================= */
 .bt-wrap { padding: 14px 16px; }
 .bt-controls {
@@ -1036,8 +1049,9 @@ dialog.modal::backdrop { background: rgba(4, 6, 10, 0.78); }
 
 @media (min-width: 1081px) and (max-width: 1420px) {
   .top #verTag { display: none; }
-  .top { gap: 6px; }
-  .top .tab { padding-left: 8px; padding-right: 8px; }
+  .top, .top .topnav { gap: 4px; }
+  .top .tab, .top .chip { padding-left: 6px; padding-right: 6px; }
+  .top .stat { padding-left: 6px; }
 }
 @media (max-width: 1080px) {
   .workspace { grid-template-columns: 1fr; }

@@ -24,7 +24,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import api, journal, node_bridge, notify
 from .math1bin import compute_range_pct, evaluate_limits
@@ -153,6 +153,7 @@ class FarmerEngine:
         self._market: dict[str, Observation] = {}
         self._outbox: queue.Queue[str] = queue.Queue(maxsize=200)
         self._sender: threading.Thread | None = None
+        self.on_live_call: Callable[[str, float, Any], None] | None = None  # Timing only. Must not raise.
         self._load()
         self._publish()
 
@@ -288,8 +289,11 @@ class FarmerEngine:
                 if task.pending_tok and not int(task.pending_token_raw):
                     raise ValueError("Missing prior receipt")
                 args.extend(["--carried-token-raw", task.pending_token_raw])
+            started = time.monotonic()
             res = node_bridge.run_executor(args + ["--live", "--mint", task.token_mint,
                                                    "--intent", str(path.resolve())])
+            if self.on_live_call:
+                self.on_live_call(args[1], 1000 * (time.monotonic() - started), res)
             self._read_receipts(task)
             signed = [r["sig"] for r in task.reconciliation if r.get("state") == "signed"]
             refused = [r["sig"] for r in task.reconciliation if r.get("state") == "preflight_refused"]

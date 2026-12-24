@@ -22,6 +22,8 @@ Node executor (read-only inspect) -> core/node_bridge.py ----^              |
 | `engine.py` | `FarmerTask` lifecycle, live execution lock-out, TP/SL/TSL, lock-free `task_snapshot()`, `observe_price()` for paper tasks |
 | `paper_sim.py` | Pure fill model: `Observation`, `CostModel`, `PaperCycle`, `exit_quote`. No I/O |
 | `paper_arena.py` | Presets A to D, shared pools, both ledgers, RPC pacing (`LiveFeed`), persistence, scorecard snapshot |
+| `backlog.py` | Today-only log of actions, errors, timings and notes. Redaction and the pasteable report |
+| `rehearsal.py` | Live open path with `--dry-run`: checks, unsigned simulation, exit quote |
 | `coin_lab.py` | One user-picked coin, eight placements plus the walk-forward AUTO variant, Jupiter read-only quotes |
 | `strategy_lock.py` | `graduate()` verdict from journal rows, bootstrap, `StrategyLock` file, `entry_blocks()` |
 | `screener.py`, `math1bin.py`, `ta.py` | Asymmetrical filter, fail-closed bans and tax checks, sizing math |
@@ -37,6 +39,7 @@ Node executor (read-only inspect) -> core/node_bridge.py ----^              |
 | `server.py` | HTTP routes, Host / Origin / client checks, strict JSON, background threads, depth cache |
 | `app.js` | State, refresh loop, Radar, launch form, Farmer, Backtest, Journal, settings |
 | `arena.js` | Scorecard, equity and cost charts, checklist, lock dialog, preset D form |
+| `backlog.js` | Notes, errors, timings, report copy, rehearsal form, browser error capture |
 | `lab.js` | Coin Lab picker, variant table, swap economics line |
 | `depth.js` | Per-bin histogram and shared `esc()` |
 | `tokens.css`, `style.css` | Obsidian Pro tokens and components |
@@ -48,13 +51,14 @@ CSP is `default-src 'self'`. Inline scripts and `style=""` attributes are blocke
 - `GET /api/arena`: scorecard snapshot, open and recent cycles, current lock
 - `POST /api/arena/start`, `/api/arena/stop`: take entries, or drain
 - `POST /api/arena/preset`: `{id: "D", name, params}`, or `params: null` to follow settings
+- `GET /api/backlog`, `GET /api/backlog/report`, `POST /api/backlog/note`, `/client`, `/rehearse`
 - `GET /api/lab`, `POST /api/lab/start` `{pool, size_sol}`, `POST /api/lab/stop` and `/api/lab/remove` `{id}`
 - `POST /api/strategy/lock`: `{strategy_id, confirm: true, override_reason}`
 - `POST /api/strategy/unlock`: `{confirm: true}`
 
 ## Runtime files (`data/`, never committed)
 
-`farmer_tasks.json`, `intents/`, `journal.jsonl`, `paper_journal.jsonl`, `paper_arena.json`, `coin_lab.json`, `paper_fills/`,
+`farmer_tasks.json`, `intents/`, `journal.jsonl`, `paper_journal.jsonl`, `paper_arena.json`, `coin_lab.json`, `backlog.json`, `paper_fills/`,
 `locked_strategy.json`, `settings.json`, `watchlist.json`, `tape/`
 
 ## Conventions that are easy to break
