@@ -11,6 +11,8 @@ Fee model
   A partial move only credits the observed change in the bin's composition, diluted by
   D/(D+C). Volume that traded back and forth between two observations cannot be seen, so
   it is reported as `unscored_chatter_sol` and never credited.
+  A feed that also reads the bin's own fee counter removes that blind spot. The fee is then the
+  measured one, plus what our own capital added to the trade, shared pro rata as above.
 """
 from __future__ import annotations
 
@@ -109,6 +111,11 @@ class Observation:
         if fee is None or self.protocol_fee_pct is None:
             return None
         return max(0.0, fee) / 100 * max(0.0, 1 - self.protocol_fee_pct / 100)
+
+    def counters(self, bin_id: int) -> dict[str, int] | None:
+        """The bin's fee counters, when the feed reads them (see `chain_feed`)."""
+        row = (self.bins or {}).get(bin_id) or {}
+        return {k: row[k] for k in ("supply", "fee_sol", "fee_tok", "unit")} if "supply" in row else None
 
     def depth(self, bin_id: int) -> float | None:
         row = (self.bins or {}).get(bin_id)
@@ -481,7 +488,7 @@ class PaperCycle:
             self.flag("bin_array_unknown")
         self.side = side
         self.bins = [dict(id=i, price=obs.bin_price(i), sol=sol / n, tok=tok / n,
-                          pool_f=1.0 if side == "BID_SOL" else 0.0) for i in ids]
+                          pool_f=1.0 if side == "BID_SOL" else 0.0, seen=obs.counters(i)) for i in ids]
         self.share_start = self.share_now = None
         self._watch_share(obs)
 
@@ -519,6 +526,11 @@ class PaperCycle:
                 continue
             own_f = b["sol"] / value
             depth = obs.depth(b["id"])
+            before, b["seen"] = b.get("seen"), obs.counters(b["id"])
+            share = 1.0
+            if before and b["seen"]:
+                share = value / ((depth or 0.0) + value)
+                self._earn(obs, b, before, b["seen"], share)
             if obs.active_bin == b["id"]:
                 if not depth:
                     continue
@@ -533,11 +545,23 @@ class PaperCycle:
                 side = "buy" if moved > 0 else "sell"
                 if rate is None:
                     self.flag("fee_unobserved")
-                credited = abs(moved) * (rate or 0.0)
+                credited = abs(moved) * (rate or 0.0) * share
                 self._convert(obs, b, side, abs(moved), credited, value, depth, costs)
-            if obs.active_bin == b["id"] and depth and rate and obs.volume_30m_sol:
+            if obs.active_bin == b["id"] and depth and rate and obs.volume_30m_sol and not b["seen"]:
                 seen = obs.volume_30m_sol * min(gap, 1800) / 1800
                 self.unscored_chatter_sol += max(0.0, seen * value / (depth + value) * rate - credited)
+
+    def _earn(self, obs: Observation, b: dict[str, Any], before: dict[str, int], after: dict[str, int], share: float) -> None:
+        """Our part of the LP fees this bin really paid since the last read."""
+        held = min(before["supply"], after["supply"])
+        sol, tokens = (share * (max(0, after[k] - before[k]) * held >> 64) / unit
+                       for k, unit in (("fee_sol", 1e9), ("fee_tok", after["unit"])))
+        self.fee_sol += sol
+        self.fee_tok += tokens
+        self.gross_fee_sol += sol + tokens * b["price"]
+        if sol or tokens:
+            self._record(obs, side="buy", tokens=tokens or 1e-12, price=b["price"], bin_id=b["id"],
+                         fee=sol + tokens * b["price"], share=share)
 
     def _convert(self, obs, b, side, moved, fee, value, depth, costs) -> None:
         tokens = moved / b["price"]

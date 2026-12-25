@@ -22,6 +22,7 @@ from ..core import api, node_bridge, notify
 from ..core.backlog import Backlog, CodeWatch, disk_commit
 from ..core.backtester import run_strategy_matrix, stress_tape, validate_tape
 from ..core.engine import FarmerEngine
+from ..core.chain_feed import ChainFeed, rpc_accounts
 from ..core.coin_lab import CoinLab, router_swap_cost
 from ..core.model_study import ModelStudy
 from ..core.journal import JournalStore
@@ -170,7 +171,9 @@ class AppRuntime:
             get_pool=watch("meteora.pool", api.get_pool)))
         self.lab = CoinLab(self.data_dir, self.journal, self.arena.feed,  # Shares the RPC budget.
                            swap_cost=watch("jupiter.quote", router_swap_cost))
-        self.study = ModelStudy(self.data_dir, self.journal, self.arena.feed,
+        self.study = ModelStudy(self.data_dir, self.journal, ChainFeed(  # One batched read, same daily RPC budget.
+                                    self.arena.usage, get_pool=watch("meteora.pool", api.get_pool),
+                                    accounts=watch("study.read", rpc_accounts)),
                                 swap_cost=watch("jupiter.quote", router_swap_cost))
         self._watch_path = self.data_dir / "watchlist.json"
         self.watchlist: set[str] = self._load_watchlist()

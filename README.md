@@ -80,16 +80,19 @@ A red bar appears when the server still runs older code than the files on disk.
 
 Open **Riset > Model Study** and press **Mulai studi** once. It then runs day and night on paper, also after a restart.
 
-- It copies the median of two public 1-bin wallets: 1.5 SOL, one bin under the price, follows the price
-  without swapping, no time limit. A -10% stop loss and the down-flip limit apply. Settings do not change it.
-- It picks coins by itself, three at a time, at random. Half are calm (average 5-minute swing under 7% and
-  under 5% moved in the last hour), half are not. In the wallets' history, calm coins did better. This tests it.
-- Every coin is judged 4 hours after entry. One that is ahead runs on for up to 24 hours, shown apart.
-- Expect up to 18 coins a day. Judge after 40. A trait counts as **clear** only when it is very unlikely to be luck.
-- Trials cut short by a restart longer than 15 minutes are thrown away.
+- Seven methods trade every coin at the same time on the same data. The base copies the median of two public
+  1-bin wallets: 1.5 SOL, one bin under the price, no swaps, 10% stop loss. The other six each change one thing.
+- It picks coins by itself, up to ten at a time, at random. Half are calm, half are not.
+- Every coin runs for 8 hours and is marked at 1, 2, 4 and 8 hours. Comparisons use the 4-hour mark.
+- Fees are measured, not guessed. Each bin on chain counts the fees it paid, so trades that went back and forth
+  between two reads are included. One RPC call reads all coins.
+- **Calon pola**: the first 40 coins suggest one rule, a method plus at most one coin trait. The rule is then fixed
+  and tested only on coins that come after. It is confirmed or rejected after at most 40 matching coins.
+- A trait or method counts as **Jelas** only when it is very unlikely to be luck.
+- Trials cut short by a restart longer than 15 minutes are thrown away. Results from before fees were measured are
+  kept apart and not mixed in.
 - Most new coins are Token-2022, whose transfer tax cannot be verified. They are tested and marked, but this bot
   refuses them live. Coins with a known transfer tax are skipped.
-- It shares the RPC budget with the Coin Lab and the arena, so leave those off for the cleanest data.
 - **Copy laporan** gives the full result to paste into the chat.
 
 ## Coin Lab

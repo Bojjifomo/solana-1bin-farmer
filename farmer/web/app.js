@@ -1,9 +1,9 @@
 import { esc, renderDepth } from "./depth.js?v=3";
 import { initArena, renderArena } from "./arena.js?v=3";
 import { initLab, renderLab, startLab } from "./lab.js?v=3";
-import { copyStudy, initStudy, renderStudy, toggleStudy } from "./study.js?v=2";
+import { copyStudy, initStudy, renderStudy, toggleStudy } from "./study.js?v=3";
 import { initBacklog, loadBacklog, renderBacklog, reportClient } from "./backlog.js?v=3";
-import { renderHome } from "./home.js?v=1";
+import { renderHome } from "./home.js?v=2";
 import { say } from "./words.js?v=1";
 import { renderChart } from "./chart.js?v=1";
 

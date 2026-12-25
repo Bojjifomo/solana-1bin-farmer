@@ -83,15 +83,18 @@ def run_lab(runtime):
 
 
 def seed_study(runtime):
-    """Fifty finished trials in which calm coins really do better, and one still running."""
+    """Seventy judged coins in which calm ones really do better, and one still running."""
     from farmer.tests.test_model_study import result
 
     rng, study = random.Random(9), runtime.study
-    study.results = [result(i, rng.gauss(2.5 if i % 2 else -2.5, 3), swing_5m_pct=2.4 if i % 2 else 13.0,
-                            age_h=3.0 if i % 3 else 90.0) for i in range(50)]
+    for i in range(70):
+        swing, noise = rng.uniform(1, 12), rng.gauss(0, 2)
+        study.results.append(result(i, 5 - swing + noise, {"once": 6 - swing + noise, "wide": 2 + noise / 2 - swing / 3},
+                                    swing_5m_pct=swing, age_h=rng.uniform(2, 900), mcap_usd=rng.uniform(1e5, 5e6)))
+    study.archive = [{}] * 11
     row = {**runtime.screener.last_rows[0], "pool": "STUDYPOOL"}
     coin = study.start(row, 1.5, runtime.settings.load(), {"tax_pct": None})
-    coin["features"] = study.results[1]["features"]
+    coin.update(features=study.results[1]["features"], marks={})
 
 
 def verified_depth(pool):
@@ -243,9 +246,9 @@ def check(browser, base, runtime, width, height, output):
     audit("lab")
     go(page, "study")
     study = page.inner_text("#studyRoot")
-    assert page.locator("#studyRoot .tile.won, #studyRoot .tile.lost").count() == 50
-    for expected in ("Koin tenang lebih cocok buat model ini", "Lagi dites", "Koin yang cocok", "Koin yang nggak cocok",
-                     "Di bawah 7%", "Jelas", "1.5 SOL, 1 bin di bawah harga"):
+    assert page.locator("#studyRoot .tile.won, #studyRoot .tile.lost").count() == 70
+    for expected in ("Calon pola", "Cara mana yang paling bagus", "Sekali jalan", "Kenapa untung atau rugi", "Ciri koin yang ngaruh",
+                     "Lagi dites", "Koin yang cocok", "Koin yang nggak cocok", "Jelas", "11 hasil lama", "1.5 SOL, 1 bin di bawah harga"):
         assert expected in study, (expected, study)
     page.click("#studyToggle")  # Offline, so it must refuse and say why.
     page.locator("#toast", has_text="unavailable offline").wait_for()
@@ -255,7 +258,7 @@ def check(browser, base, runtime, width, height, output):
     assert "Model Study report" in page.input_value("#studyReport")
     audit("study")
     go(page, "home")
-    page.locator("#homeRoot", has_text="Koin tenang lebih cocok").wait_for()
+    page.locator("#homeRoot", has_text="Model Study: ").wait_for()
     audit("home")
     go(page, "lab")
     page.click(".lab-stop")
