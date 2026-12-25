@@ -24,7 +24,8 @@ Node executor (read-only inspect) -> core/node_bridge.py ----^              |
 | `paper_arena.py` | Presets A to D, shared pools, both ledgers, RPC pacing (`LiveFeed`), persistence, scorecard snapshot |
 | `backlog.py` | Today-only log of actions, errors, timings and notes. Redaction and the pasteable report |
 | `rehearsal.py` | Live open path with `--dry-run`: checks, unsigned simulation, exit quote |
-| `model_study.py` | The wallets' median model on self-picked coins around the clock, 4-hour comparison by entry traits |
+| `model_study.py` | Seven methods on self-picked coins around the clock, traits at entry, and one rule that later coins must confirm |
+| `chain_feed.py` | Batched read-only DLMM reader for the study: one RPC call for all coins, with measured bin fees |
 | `coin_lab.py` | One user-picked coin, eight placements plus the walk-forward AUTO variant and the paired max-hold test, Jupiter read-only quotes |
 | `strategy_lock.py` | `graduate()` verdict from journal rows, bootstrap, `StrategyLock` file, `entry_blocks()` |
 | `screener.py`, `math1bin.py`, `ta.py` | Asymmetrical filter, fail-closed bans and tax checks, sizing math |

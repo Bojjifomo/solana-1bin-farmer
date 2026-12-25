@@ -1,7 +1,7 @@
 // Beranda: what is happening now, the one next step, and the shortest way to act on it.
 import { esc } from "./depth.js?v=3";
 import { say } from "./words.js?v=1";
-import { pct, studyBoard, studyHeadline } from "./study.js?v=2";
+import { pct, studyBoard, studyHeadline } from "./study.js?v=3";
 
 const $ = sel => document.querySelector(sel);
 const sol = v => `${v >= 0 ? "+" : ""}${v.toFixed(3)}`;
@@ -15,8 +15,8 @@ export function nextStep({ status, study, backlog }) {
   if (backlog?.issues.some(i => i.level === "error")) return { title: "Ada error hari ini", text: "Cek Backlog, lalu copy laporannya buat Claude.", label: "Buka Backlog", action: "backlog" };
   if (!study || study.error) return { title: "Studi nggak bisa jalan", text: study?.error || "Server belum kenal fitur ini.", label: "Buka Backlog", action: "backlog" };
   const ev = study.evaluation;
-  if (ev.coins >= ev.target) return { title: "Datanya sudah cukup", text: "Copy laporannya dan kirim ke Claude buat dievaluasi.", label: "Copy laporan", action: "copy-study" };
-  if (!study.enabled) return { title: "Mulai Model Study", text: "Bot milih koin sendiri dan ngetes model wallet tadi di paper. Uang asli nggak kepakai.", label: "Mulai studi", action: "toggle-study" };
+  if (ev.rule && ev.rule.status !== "testing") return { title: "Hasil studinya keluar", text: "Copy laporannya dan kirim ke Claude buat dievaluasi.", label: "Copy laporan", action: "copy-study" };
+  if (!study.enabled) return { title: "Mulai Model Study", text: "Bot milih koin sendiri dan ngetes tujuh cara di paper. Uang asli nggak kepakai.", label: "Mulai studi", action: "toggle-study" };
   const waiting = study.running.filter(c => c.net_4h_pct == null).map(c => c.started_at + 4 * 3600);
   return { title: "Biarkan jalan", text: waiting.length ? `Koin berikutnya selesai sekitar jam ${clock(Math.min(...waiting))}. Pastikan Mac nggak sleep.` : "Lagi nyari koin buat dites. Pastikan Mac nggak sleep." };
 }
@@ -50,7 +50,7 @@ export function renderHome(data, act) {
     <section class="next"><div><h1>${esc(step.title)}</h1><p>${esc(step.text)}</p></div>
       ${step.label ? `<button type="button" class="btn btn-primary" data-act="${step.action}">${step.label}</button>` : ""}</section>
     ${ev ? `<section><div class="sec-head"><h2>Model Study: ${studyHeadline(study)}</h2><button type="button" class="link" data-act="study">Lihat detail</button></div>
-      ${ev.coins ? `<p class="lede">${ev.overall.win_pct}% koin untung di jam ke-4, median <b class="${tone(ev.overall.median_pct)}">${pct(ev.overall.median_pct)}</b>. ${ev.coins < ev.target ? "Belum bisa disimpulkan." : ""}</p>` : ""}
+      ${ev.coins ? `<p class="lede">${ev.overall.win_pct}% koin untung di jam ke-4, median <b class="${tone(ev.overall.median_pct)}">${pct(ev.overall.median_pct)}</b>. ${["confirmed", "failed"].includes(ev.rule?.status) ? "" : "Belum bisa disimpulkan."}</p>` : ""}
       ${studyBoard(study)}</section>` : ""}
     <div class="two">
       <section><div class="sec-head"><h2>Koin yang lolos filter</h2><button type="button" class="link" data-act="radar">Semua koin</button></div>${candidates(pools)}</section>
