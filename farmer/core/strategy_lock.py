@@ -18,7 +18,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from .paper_sim import EXCLUDING_FLAGS
+from .math1bin import TREND_GATE_OFF, supertrend_allows_entry, trend_gate_allows_entry
+from .paper_sim import EXCLUDING_FLAGS, finite
 from .settings import atomic_write_text
 
 MIN_CYCLES, MIN_TOKENS = 20, 5
@@ -187,6 +188,17 @@ def entry_blocks(params: dict[str, Any], row: dict[str, Any]) -> list[str]:
             blocks.append(f"Support wall below {params['min_wall_ratio']}x or unverified")
     if params.get("refuse_air_pocket") and row.get("air_pocket_risk") is not False:
         blocks.append("Air pocket or unverified depth")
+    min_trend = finite(params.get("min_trend_pct"))
+    if min_trend is not None and min_trend > TREND_GATE_OFF:
+        trend_pct = finite(row.get("ema_trend_pct"))
+        if not trend_gate_allows_entry(trend_pct, min_trend):
+            blocks.append(f"EMA trend below {min_trend:+.2f}% or unverified")
+    st_mult = finite(params.get("supertrend_mult"))
+    if st_mult is not None and st_mult > 0.0:
+        raw_bull = row.get("supertrend_bull")
+        st_bull = raw_bull if isinstance(raw_bull, bool) else None
+        if not supertrend_allows_entry(st_bull, st_mult):
+            blocks.append("SuperTrend not BULL or unverified")
     return blocks
 
 

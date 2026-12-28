@@ -21,12 +21,24 @@ import math
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from .math1bin import evaluate_limits
+from .math1bin import (
+    SUPERTREND_PERIOD,
+    TREND_EMA_FAST_BARS,
+    TREND_EMA_SLOW_BARS,
+    TREND_GATE_OFF,
+    dual_ema_trend_pct,
+    ema_step,
+    evaluate_limits,
+    supertrend_should_exit,
+    supertrend_step,
+    trend_gate_should_pull_bid,
+)
 
 BINS_PER_ARRAY = 70
 BIN_ARRAY_RENT_SOL = 0.07143744  # @meteora-ag/dlmm BIN_ARRAY_FEE, never refunded to the LP
 DUST_SOL = 1e-6
 INPUT_ONLY, ONLY_Y = 0, 1        # @meteora-ag/dlmm CollectFeeMode
+INDICATOR_BAR_SEC = 300.0        # Fixed 5-minute OHLC bar cadence for causal EMA / SuperTrend indicators.
 
 # Flags that make a finished cycle unusable as evidence. Other flags are informational.
 EXCLUDING_FLAGS = frozenset({
@@ -42,6 +54,33 @@ def finite(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) else None
+
+
+def update_ohlc_bar(
+    bar: dict[str, Any] | None,
+    ts: float,
+    price: float,
+    bar_sec: float = INDICATOR_BAR_SEC,
+) -> tuple[dict[str, Any] | None, tuple[float, float, float] | None]:
+    """Aggregate causal OHLC bars from price ticks; returns (forming_bar, closed_hlc_or_None)."""
+    p = finite(price)
+    if p is None or p <= 0:
+        return bar, None
+    if bar_sec <= 0:
+        return None, (p, p, p)
+    bucket = int(ts // bar_sec)
+    if bar is None:
+        return {"bucket": bucket, "high": p, "low": p, "close": p}, None
+    cur_bucket = int(bar["bucket"])
+    if bucket <= cur_bucket:
+        return {
+            "bucket": cur_bucket,
+            "high": max(float(bar["high"]), p),
+            "low": min(float(bar["low"]), p),
+            "close": p,
+        }, None
+    closed = (float(bar["high"]), float(bar["low"]), float(bar["close"]))
+    return {"bucket": bucket, "high": p, "low": p, "close": p}, closed
 
 
 @dataclass(frozen=True)
@@ -333,6 +372,11 @@ class PaperCycle:
     placed_offset: int = 1
     oor_since: float | None = None
     peak_pnl_pct: float = 0.0
+    ema_fast: float | None = None
+    ema_slow: float | None = None
+    trend_samples: int = 0
+    st_state: dict[str, Any] | None = None
+    ind_bar: dict[str, Any] | None = None
     share_start: float | None = None
     share_now: float | None = None
     flags: list[str] = field(default_factory=list)
@@ -430,6 +474,7 @@ class PaperCycle:
         self.last_rate = rate if rate is not None else self.last_rate
         pnl_pct = 100 * self.mark(obs.price) / self.initial_sol
         self.peak_pnl_pct = max(self.peak_pnl_pct, pnl_pct)
+        self._update_indicators(obs)
         self._watch_share(obs)
 
         if self.pending_leg:
@@ -458,6 +503,23 @@ class PaperCycle:
                 close, reason = True, f"crowding_exit (bin share down {decline:.0f}%)"
         if not close and self.down_flips >= p.get("max_consecutive_down_flips", 5):
             close, reason = True, f"Anti-freefall cut ({self.down_flips} consecutive down flips)"
+        st_mult = finite(p.get("supertrend_mult"))
+        if not close and st_mult is not None and st_mult > 0.0 and self.st_state:
+            st_bull = (self.st_state["dir"] == "BULL") if self.st_state["count"] >= SUPERTREND_PERIOD else None
+            if supertrend_should_exit(st_bull, st_mult):
+                close, reason = True, "SuperTrend flipped BEAR"
+        min_trend = finite(p.get("min_trend_pct"))
+        if (
+            not close
+            and min_trend is not None
+            and min_trend > TREND_GATE_OFF
+            and self.side == "BID_SOL"
+            and self.trend_samples >= TREND_EMA_FAST_BARS
+            and self.totals()[1] * obs.price <= DUST_SOL
+        ):
+            t_pct = dual_ema_trend_pct(self.ema_fast, self.ema_slow)
+            if trend_gate_should_pull_bid(t_pct, min_trend):
+                close, reason = True, f"Trend gate pulled resting SOL bid ({t_pct:+.2f}%)"
         if close:
             self.schedule("CLOSE", obs.ts, costs, reason)
             return "close_requested"
@@ -473,6 +535,30 @@ class PaperCycle:
         self.oor_since = None
         self.schedule(move, obs.ts, costs)
         return "rebalance_requested"
+
+    def _update_indicators(self, obs: Observation) -> None:
+        """Advance causal EMA trend and Wilder-ATR SuperTrend on closed OHLC bars."""
+        min_trend = finite(self.params.get("min_trend_pct"))
+        st_mult = finite(self.params.get("supertrend_mult"))
+        want_trend = min_trend is not None and min_trend > TREND_GATE_OFF
+        want_st = st_mult is not None and st_mult > 0.0
+        if not (want_trend or want_st) or obs.price <= 0:
+            return
+        raw_sec = finite(self.params.get("indicator_bar_sec"))
+        bar_sec = INDICATOR_BAR_SEC if raw_sec is None else raw_sec
+        self.ind_bar, closed = update_ohlc_bar(self.ind_bar, obs.ts, obs.price, bar_sec)
+        if closed is None:
+            return
+        high, low, close = closed
+        if want_trend:
+            self.ema_fast = ema_step(self.ema_fast, close, TREND_EMA_FAST_BARS)
+            self.ema_slow = ema_step(self.ema_slow, close, TREND_EMA_SLOW_BARS)
+            self.trend_samples += 1
+        if want_st:
+            self.st_state = supertrend_step(
+                self.st_state, high, low, close,
+                period=SUPERTREND_PERIOD, mult=st_mult,
+            )
 
     def _place(self, obs: Observation, costs: CostModel, side: str, sol: float, tok: float) -> None:
         n = max(1, int(self.params.get("bins", 1)))
@@ -513,6 +599,7 @@ class PaperCycle:
         self.unbooked["rent_paid_sol"] = costs.rent_reserve_sol
         self._spend(costs, 2, costs.meteora_priority_sol)
         self._place(obs, costs, "BID_SOL", self.initial_sol, 0.0)
+        self._update_indicators(obs)
         return "opened"
 
     def _accrue(self, obs: Observation, costs: CostModel, gap: float) -> None:

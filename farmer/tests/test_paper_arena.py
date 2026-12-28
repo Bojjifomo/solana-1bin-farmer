@@ -171,9 +171,52 @@ class TestArena(ArenaCase):
     def test_params_are_validated(self):
         base = built_in_presets(self.cfg)["A"]["params"]
         for bad in ({"bins": 9}, {"bins": 1.5}, {"stop_loss_pct": 5}, {"stop_loss_pct": float("nan")}, {"nope": 1},
-                    {"max_hold_hours": None}, {"refuse_air_pocket": "yes"}, {"crowding_drop_pct": 0}):
+                    {"max_hold_hours": None}, {"refuse_air_pocket": "yes"}, {"crowding_drop_pct": 0},
+                    {"min_trend_pct": -101}, {"min_trend_pct": 101}, {"supertrend_mult": -0.5}, {"supertrend_mult": 25}):
             with self.assertRaises(ValueError, msg=str(bad)):
                 clean_params(bad, base)
+        ok = clean_params({"min_trend_pct": -100, "supertrend_mult": 1.5}, base)
+        self.assertEqual((ok["min_trend_pct"], ok["supertrend_mult"]), (-100.0, 1.5))
+        cleared = clean_params({"min_trend_pct": None, "supertrend_mult": ""}, ok)
+        self.assertEqual((cleared["min_trend_pct"], cleared["supertrend_mult"]), (None, None))
+
+    def test_supertrend_entry_gate_warms_up_and_seeds_preset_d(self):
+        self.arena.edit_control({"supertrend_mult": 1.5, "min_trend_pct": -100.0}, self.cfg, "SuperTrend")
+        # Row blocks A/B/C (effective_ratio < 1.8) so only Preset D can trade it once SuperTrend warms up.
+        only_d = [row(effective_ratio=1.2, support_wall_ratio=0.5)]
+        self.tick(only_d, dt=300)
+        self.assertEqual(list(self.arena.pools), ["POOL"])
+        self.assertEqual(self.arena.cycles, [])  # Blocked while SuperTrend is unwarmed.
+        for step in range(1, 6):
+            self.arena.feed.active["POOL"] = step
+            self.tick(only_d, dt=300)
+        # A transient stale scan (> max_age_sec) must NOT wipe accumulated warmup bars.
+        self.tick(only_d, dt=150, scan_age=180)
+        self.assertEqual(len(self.arena._bars["POOL"]["bars"]), 5)
+        for step in range(6, 12):
+            self.arena.feed.active["POOL"] = step
+            self.tick(only_d, dt=300)
+        d_cycles = [c for c in self.arena.cycles if c.strategy_id.startswith("D")]
+        self.assertEqual(len(d_cycles), 2)
+        self.assertTrue(all(c.st_state and c.st_state["dir"] == "BULL" for c in d_cycles))
+
+    def test_legacy_presets_without_indicator_keys_keep_versions_and_remain_editable(self):
+        self.arena.publish(self.cfg)
+        self.arena.edit_control({"stop_loss_pct": -5.0}, self.cfg, "LegacyCustom")
+        saved = json.loads(self.arena.path.read_text(encoding="utf-8"))
+        for preset in saved["presets"].values():
+            preset["params"].pop("min_trend_pct", None)
+            preset["params"].pop("supertrend_mult", None)
+        self.arena.path.write_text(json.dumps(saved), encoding="utf-8")
+        self.arena = self.make()
+        ids = [p["strategy_id"] for p in self.arena.publish(self.cfg)["presets"]]
+        self.assertEqual(ids, ["Av1", "Bv1", "Cv1", "Dv2"])
+        # Disabled sentinel edits on legacy preset are no-ops and keep version history.
+        with self.assertRaises(ValueError):
+            self.arena.edit_control({"min_trend_pct": -100.0, "supertrend_mult": 0.0}, self.cfg)
+        # Enabling SuperTrend on legacy custom Preset D succeeds without Unknown preset fields.
+        updated = self.arena.edit_control({"supertrend_mult": 1.5}, self.cfg, "LegacyPlusST")
+        self.assertEqual((updated["strategy_id"], updated["params"]["supertrend_mult"]), ("Dv3", 1.5))
 
     def test_lock_needs_the_current_version_and_never_edits_settings(self):
         self.arena.publish(self.cfg)

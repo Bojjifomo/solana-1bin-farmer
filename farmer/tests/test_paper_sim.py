@@ -7,9 +7,9 @@ from dataclasses import replace
 
 from farmer.core.backtester import replay_tape
 from farmer.core.engine import FarmerEngine, FarmerTask
-from farmer.core.paper_sim import (BIN_ARRAY_RENT_SOL, CostModel, INPUT_ONLY, ONLY_Y, Observation, PaperCycle,
-                                   bin_array_rent, bin_from_anchor, crossing_fill, detect_oor, exit_quote,
-                                   fee_asset, observation_from_chain, quote_price_sol)
+from farmer.core.paper_sim import (BIN_ARRAY_RENT_SOL, INDICATOR_BAR_SEC, CostModel, INPUT_ONLY, ONLY_Y, Observation,
+                                   PaperCycle, bin_array_rent, bin_from_anchor, crossing_fill, detect_oor, exit_quote,
+                                   fee_asset, observation_from_chain, quote_price_sol, update_ohlc_bar)
 
 T0 = 1_800_000_000.0
 STEP = 100
@@ -253,6 +253,64 @@ class TestAccounting(unittest.TestCase):
         cycle.step(obs(38, -2), CostModel())
         cycle.step(obs(50, -2), CostModel())
         self.assertIn("Anti-freefall", cycle.pending_leg["reason"])
+
+    def test_ohlc_bar_aggregation_and_supertrend_bear_exit(self):
+        bar, closed = update_ohlc_bar(None, 300.0, 1.0, 300.0)
+        self.assertIsNone(closed)
+        bar, closed = update_ohlc_bar(bar, 420.0, 1.2, 300.0)
+        self.assertIsNone(closed)
+        bar, closed = update_ohlc_bar(bar, 540.0, 0.9, 300.0)
+        self.assertIsNone(closed)
+        bar, closed = update_ohlc_bar(bar, 600.0, 1.1, 300.0)
+        self.assertEqual(closed, (1.2, 0.9, 0.9))
+        self.assertEqual(bar["bucket"], 2)
+
+        # Disabled sentinels (-100 / 0) leave indicator state untouched
+        off = opened(min_trend_pct=-100.0, supertrend_mult=0.0)
+        off.step(obs(320, 0), CostModel())
+        self.assertIsNone(off.st_state)
+        self.assertIsNone(off.ind_bar)
+        self.assertEqual(off.trend_samples, 0)
+
+        # Active SuperTrend on 5m bars stays open during steady uptrend, then closes on BEAR flip
+        costs = CostModel(max_gap_sec=600.0)
+        cycle = opened(costs, obs(13, 0), supertrend_mult=1.5, rebalance_delay_sec=9999)
+        t = 13.0
+        for i in range(1, 12):
+            t += INDICATOR_BAR_SEC
+            act = cycle.step(obs(t, i), costs)
+            self.assertNotEqual(act, "close_requested")
+        self.assertEqual(cycle.st_state["dir"], "BULL")
+        # Breakdown bar closes below lower band; next bar open triggers BEAR exit
+        t += INDICATOR_BAR_SEC
+        cycle.step(obs(t, -2), costs)
+        t += INDICATOR_BAR_SEC
+        self.assertEqual(cycle.step(obs(t, -2), costs), "close_requested")
+        self.assertEqual(cycle.pending_leg["reason"], "SuperTrend flipped BEAR")
+        self.assertEqual(cycle.step(obs(t + 15, -2), costs), "closed")
+        self.assertAlmostEqual(replay_tape(cycle.fills)["cycles"][0]["net_sol"], cycle.net_sol, delta=1e-8)
+
+    def test_trend_gate_pulls_unfilled_resting_bid_only(self):
+        costs = CostModel(max_gap_sec=600.0)
+        # Resting unfilled BID_SOL (bin 14) pulls once fast EMA falls below slow EMA minus hysteresis
+        cycle = opened(costs, obs(13, 20), offset=6, min_trend_pct=0.0, rebalance_delay_sec=9999)
+        t = 13.0
+        act = "hold"
+        for active in (19, 18, 17, 16, 15, 15, 15, 15, 15, 15, 15, 15, 15):
+            t += INDICATOR_BAR_SEC
+            act = cycle.step(obs(t, active), costs)
+            if act == "close_requested":
+                break
+        self.assertEqual(act, "close_requested")
+        self.assertIn("Trend gate pulled resting SOL bid", cycle.pending_leg["reason"])
+
+        # Once the BID_SOL has converted to tokens (non-dust), trend pull does NOT close it
+        filled = opened(costs, obs(13, 0), min_trend_pct=5.0, rebalance_delay_sec=9999)
+        t = 13.0
+        for i in range(15):
+            t += INDICATOR_BAR_SEC
+            act = filled.step(obs(t, -2 - (i % 2)), costs)
+            self.assertNotEqual(act, "close_requested")
 
 
 class TestCoordinates(unittest.TestCase):
