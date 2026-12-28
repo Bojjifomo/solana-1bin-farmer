@@ -20,9 +20,11 @@ from typing import Any, Callable
 from . import api, node_bridge
 from .backtester import replay_tape
 from .journal import JournalStore
-from .paper_sim import (CostModel, Observation, PaperCycle, bin_from_anchor, finite,
-                        observation_from_chain, quote_price_sol, wall_metrics)
-from .settings import atomic_write_text, clean_limits
+from .math1bin import (SUPERTREND_PERIOD, TREND_EMA_FAST_BARS, TREND_EMA_SLOW_BARS, TREND_GATE_OFF,
+                       dual_ema_trend_pct, ema_step, supertrend_step)
+from .paper_sim import (INDICATOR_BAR_SEC, CostModel, Observation, PaperCycle, bin_from_anchor, finite,
+                        observation_from_chain, quote_price_sol, update_ohlc_bar, wall_metrics)
+from .settings import LIMIT_RULES, atomic_write_text, clean_limits
 from .strategy_lock import StrategyLock, entry_blocks, graduate, metrics, stress_badge
 
 LEDGERS = ("1.0", "1.5")
@@ -30,11 +32,15 @@ PRESET_IDS = ("A", "B", "C", "D")
 REPLAY_TOLERANCE_SOL = 1e-8
 OPEN_STATES = ("PENDING_OPEN", "OPEN")
 LOST_POOL_SEC = 3600
+MAX_BARS = 120
+MAX_BAR_POOLS = 32
 
 INT_PARAMS = {"bins": (1, 5), "rebalance_delay_sec": (0, 600), "min_oos_bins": (1, 10),
               "max_consecutive_down_flips": (1, 50)}
 FLOAT_PARAMS = {"max_hold_hours": (0.1, 72), "crowding_drop_pct": (1, 99),
-                "min_effective_ratio": (0, 50), "min_wall_ratio": (0, 1000)}
+                "min_effective_ratio": (0, 50), "min_wall_ratio": (0, 1000),
+                "min_trend_pct": (-100, 100), "supertrend_mult": (0, 20)}
+VALID_PARAMS = frozenset(INT_PARAMS) | frozenset(FLOAT_PARAMS) | frozenset(LIMIT_RULES) | {"refuse_air_pocket"}
 
 
 def control_params(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -49,6 +55,8 @@ def control_params(cfg: dict[str, Any]) -> dict[str, Any]:
         "crowding_drop_pct": (float(micro.get("crowding_drop_pct", 50))
                               if micro.get("crowding_exit_enabled") is True else None),
         "min_effective_ratio": None, "min_wall_ratio": None, "refuse_air_pocket": False,
+        "min_trend_pct": finite(farmer.get("min_trend_pct")),
+        "supertrend_mult": finite(farmer.get("supertrend_mult")),
         **{"take_profit_pct": None, "stop_loss_pct": None, "trailing_stop_trigger_pct": None,
            "trailing_stop_drop_pct": None},
         **clean_limits(farmer.get("default_limits")),
@@ -58,7 +66,8 @@ def control_params(cfg: dict[str, Any]) -> dict[str, Any]:
 def built_in_presets(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
     common = {"bins": 1, "min_oos_bins": 1, "max_consecutive_down_flips": 5, "max_hold_hours": 4.0,
               "crowding_drop_pct": None, "min_effective_ratio": 1.8, "min_wall_ratio": None,
-              "refuse_air_pocket": False, "take_profit_pct": 20.0, "stop_loss_pct": -10.0,
+              "refuse_air_pocket": False, "min_trend_pct": None, "supertrend_mult": None,
+              "take_profit_pct": 20.0, "stop_loss_pct": -10.0,
               "trailing_stop_trigger_pct": 10.0, "trailing_stop_drop_pct": 5.0, "rebalance_delay_sec": 6}
     strict = {**common, "min_wall_ratio": 1.5, "refuse_air_pocket": True}
     return {
@@ -71,7 +80,7 @@ def built_in_presets(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def clean_params(patch: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
-    unknown = set(patch) - set(base)
+    unknown = set(patch) - (set(base) | VALID_PARAMS)
     if unknown:
         raise ValueError(f"Unknown preset fields: {', '.join(sorted(unknown))}")
     out = {**base, **clean_limits(patch)}
@@ -94,8 +103,20 @@ def clean_params(patch: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _canonical(params: dict[str, Any]) -> dict[str, Any]:
+    """Omit disabled optional indicator keys so no-op upgrades keep preset digests stable."""
+    out = dict(params)
+    min_trend = finite(out.get("min_trend_pct"))
+    if min_trend is None or min_trend <= TREND_GATE_OFF:
+        out.pop("min_trend_pct", None)
+    st_mult = finite(out.get("supertrend_mult"))
+    if st_mult is None or st_mult <= 0.0:
+        out.pop("supertrend_mult", None)
+    return out
+
+
 def _digest(params: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()[:12]
+    return hashlib.sha256(json.dumps(_canonical(params), sort_keys=True).encode()).hexdigest()[:12]
 
 
 def _basis(cfg: dict[str, Any]) -> str:
@@ -204,6 +225,7 @@ class PaperArena:
         self.error: str | None = None
         self.note = ""
         self._latest: dict[str, Observation] = {}
+        self._bars: dict[str, dict[str, Any]] = {}
         self._scanned: dict[str, int] = {}
         self._load()
         self.feed = feed or LiveFeed(self.usage)
@@ -217,11 +239,12 @@ class PaperArena:
             self.presets = data["presets"]
             self.cycles = [PaperCycle.from_dict(c) for c in data["cycles"]]
             self.last_closed, self.pools, self.usage = data["last_closed"], data["pools"], data["usage"]
+            self._bars = data.get("bars") if isinstance(data.get("bars"), dict) else {}
         except FileNotFoundError:
             return
         except (OSError, ValueError, KeyError, TypeError):
             # Paper state must not stop live stop-loss polling. Keep the file and refuse to run.
-            self.presets, self.cycles, self.last_closed, self.pools, self.usage = {}, [], {}, {}, {}
+            self.presets, self.cycles, self.last_closed, self.pools, self.usage, self._bars = {}, [], {}, {}, {}, {}
             self.error = "paper_arena.json is unreadable. Move it away to restart the arena."
             return
         # A crash between the journal write and this file must not record a cycle twice.
@@ -231,7 +254,8 @@ class PaperArena:
     def _save(self) -> None:
         atomic_write_text(self.path, json.dumps({
             "schema": 1, "presets": self.presets, "cycles": [c.to_dict() for c in self.cycles],
-            "last_closed": self.last_closed, "pools": self.pools, "usage": self.usage}, allow_nan=False))
+            "last_closed": self.last_closed, "pools": self.pools, "usage": self.usage,
+            "bars": self._bars}, allow_nan=False))
 
     # ---- presets -------------------------------------------------------
     def sync_presets(self, cfg: dict[str, Any]) -> None:
@@ -271,6 +295,60 @@ class PaperArena:
             raise ValueError(self.error)
 
     # ---- trading loop --------------------------------------------------
+    def _record_bar(self, obs: Observation) -> None:
+        price = finite(obs.price)
+        if price is None or price <= 0:
+            return
+        rec = self._bars.setdefault(obs.pool, {"bars": [], "open": None})
+        rec["open"], closed = update_ohlc_bar(rec.get("open"), obs.ts, price, INDICATOR_BAR_SEC)
+        if closed is not None:
+            rec["bars"] = [*rec.get("bars", []), list(closed)][-MAX_BARS:]
+        rec["updated_at"] = obs.ts
+
+    def _prune_bars(self, now: float) -> None:
+        keep = {p: b for p, b in self._bars.items()
+                if p in self.pools or now - (finite(b.get("updated_at")) or 0.0) < LOST_POOL_SEC}
+        if len(keep) > MAX_BAR_POOLS:
+            ordered = sorted(
+                keep.items(),
+                key=lambda item: (item[0] in self.pools, finite(item[1].get("updated_at")) or 0.0),
+                reverse=True,
+            )
+            keep = dict(ordered[:MAX_BAR_POOLS])
+        self._bars = keep
+
+    def _pool_indicators(self, pool: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Causal EMA trend & Wilder-ATR SuperTrend state for `pool` from observed closed OHLC bars."""
+        min_trend = finite(params.get("min_trend_pct"))
+        st_mult = finite(params.get("supertrend_mult"))
+        want_trend = min_trend is not None and min_trend > TREND_GATE_OFF
+        want_st = st_mult is not None and st_mult > 0.0
+        if not (want_trend or want_st):
+            return {"enabled": False, "ema_fast": None, "ema_slow": None, "trend_samples": 0,
+                    "ema_trend_pct": None, "st_state": None, "supertrend_bull": None, "ind_bar": None}
+        rec = self._bars.get(pool) or {}
+        ema_fast = ema_slow = None
+        trend_samples = 0
+        st_state = None
+        for bar in rec.get("bars") or ():
+            if len(bar) != 3:
+                continue
+            high, low, close = float(bar[0]), float(bar[1]), float(bar[2])
+            if want_trend:
+                ema_fast = ema_step(ema_fast, close, TREND_EMA_FAST_BARS)
+                ema_slow = ema_step(ema_slow, close, TREND_EMA_SLOW_BARS)
+                trend_samples += 1
+            if want_st:
+                st_state = supertrend_step(st_state, high, low, close, period=SUPERTREND_PERIOD, mult=st_mult)
+        trend_pct = dual_ema_trend_pct(ema_fast, ema_slow) if trend_samples >= TREND_EMA_FAST_BARS else None
+        st_bull = (st_state["dir"] == "BULL") if (st_state and st_state["count"] >= SUPERTREND_PERIOD) else None
+        open_bar = rec.get("open")
+        return {
+            "enabled": True, "ema_fast": ema_fast, "ema_slow": ema_slow, "trend_samples": trend_samples,
+            "ema_trend_pct": trend_pct, "st_state": dict(st_state) if st_state else None,
+            "supertrend_bull": st_bull, "ind_bar": dict(open_bar) if isinstance(open_bar, dict) else None,
+        }
+
     def _choose_pools(self, rows: list[dict[str, Any]], arena: dict[str, Any], now: float, enabled: bool) -> None:
         busy = {c.pool for c in self.cycles}
         self.pools = {p: info for p, info in self.pools.items() if p in busy}
@@ -282,20 +360,30 @@ class PaperArena:
             if len(self.pools) >= int(arena.get("max_pools", 4)):
                 break
             if (row["pool"] in self.pools or row["token_mint"] in mints or not eligible(row)
-                    or not any(self._can_enter(p, ledger, row, now, cooldown)
+                    or not any(self._can_enter(p, ledger, row, now, cooldown, check_indicators=False)
                                for p in self.presets.values() for ledger in LEDGERS)):
                 continue
             mints.add(row["token_mint"])
             self.pools[row["pool"]] = {k: row[k] for k in ("pool", "symbol", "token_mint", "bin_step_bps", "sol_is_x",
                                                           "tax_pct")}
 
-    def _can_enter(self, preset, ledger, row, now, cooldown) -> bool:
+    def _can_enter(self, preset, ledger, row, now, cooldown, *, check_indicators: bool = True,
+                   indicators: dict[str, Any] | None = None) -> bool:
         sid = preset["strategy_id"]
         if any(c.strategy_id == sid and c.ledger == ledger and c.token_mint == row["token_mint"] for c in self.cycles):
             return False
         if now - self.last_closed.get(f"{sid}:{ledger}:{row['token_mint']}", 0) < cooldown:
             return False
-        return not entry_blocks(preset["params"], row)
+        params = preset["params"]
+        if not check_indicators:
+            params = {k: v for k, v in params.items() if k not in ("min_trend_pct", "supertrend_mult")}
+            return not entry_blocks(params, row)
+        if indicators is None:
+            indicators = self._pool_indicators(row["pool"], params)
+        if indicators["enabled"]:
+            row = {**row, "ema_trend_pct": indicators["ema_trend_pct"],
+                   "supertrend_bull": indicators["supertrend_bull"]}
+        return not entry_blocks(params, row)
 
     def tick(self, rows: list[dict[str, Any]], cfg: dict[str, Any], *, source: str, scan_age: float,
              now: float | None = None) -> None:
@@ -324,6 +412,7 @@ class PaperArena:
             with self._lock:
                 for pool, obs in observed.items():
                     self._latest[pool] = obs
+                    self._record_bar(obs)
                     self._advance(obs)
                     row = by_pool.get(pool)
                     if enabled and row and obs.verified and eligible(row):
@@ -354,6 +443,7 @@ class PaperArena:
                 cycle.expire(now, CostModel(**cycle.costs))
                 self._finish(cycle)
             self.cycles.remove(cycle)
+        self._prune_bars(now)
 
     def _advance(self, obs: Observation) -> None:
         for cycle in [c for c in self.cycles if c.pool == obs.pool]:
@@ -366,18 +456,27 @@ class PaperArena:
     def _enter(self, obs: Observation, row: dict[str, Any], arena: dict[str, Any], cfg: dict[str, Any]) -> None:
         cooldown = float(arena.get("reentry_cooldown_min", 60)) * 60
         for preset in self.presets.values():
+            indicators = self._pool_indicators(obs.pool, preset["params"])
             cycle_id = uuid.uuid4().hex[:12]  # Shared by both ledgers when they enter together.
             for ledger in LEDGERS:
-                if not self._can_enter(preset, ledger, row, obs.ts, cooldown):
+                if not self._can_enter(preset, ledger, row, obs.ts, cooldown, indicators=indicators):
                     continue
                 costs = CostModel.from_config(cfg, ledger)
+                seed = ({
+                    "ema_fast": indicators["ema_fast"],
+                    "ema_slow": indicators["ema_slow"],
+                    "trend_samples": indicators["trend_samples"],
+                    "st_state": dict(indicators["st_state"]) if indicators["st_state"] else None,
+                    "ind_bar": dict(indicators["ind_bar"]) if indicators["ind_bar"] else None,
+                } if indicators["enabled"] else {})
                 cycle = PaperCycle(
                     cycle_id=cycle_id, strategy_id=preset["strategy_id"], ledger=ledger, pool=obs.pool,
                     symbol=row["symbol"], token_mint=obs.token_mint, size_sol=float(arena.get("start_sol", 0.5)),
                     params=dict(preset["params"]), opened_at=obs.ts, costs=asdict(costs),
                     entry={"decided_at": obs.ts, "effective_fee_pct": obs.effective_fee_pct,
                            "effective_ratio": row.get("effective_ratio"), "onchain_verified": obs.verified,
-                           **wall_metrics(obs)})
+                           **wall_metrics(obs)},
+                    **seed)
                 cycle.schedule("OPEN", obs.ts, costs)
                 self.cycles.append(cycle)
 

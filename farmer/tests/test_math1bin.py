@@ -4,11 +4,20 @@ from __future__ import annotations
 import unittest
 
 from farmer.core.math1bin import (
+    SUPERTREND_PERIOD,
+    TREND_GATE_OFF,
     compute_1bin_metrics,
     compute_range_pct,
+    dual_ema_trend_pct,
+    ema_step,
     evaluate_limits,
     ev_edge_per_cross_pct,
     fee_binstep_ratio,
+    supertrend_allows_entry,
+    supertrend_should_exit,
+    supertrend_step,
+    trend_gate_allows_entry,
+    trend_gate_should_pull_bid,
 )
 from farmer.core.screener import ActiveBinScreener, evaluate_pool, parse_meteora_pool, sample_offline_pools
 from farmer.core.settings import SettingsStore
@@ -89,6 +98,54 @@ class TestMath1Bin(unittest.TestCase):
             trailing_stop_trigger_pct=10.0, trailing_stop_drop_pct=5.0,
         )
         self.assertFalse(ok)
+
+    def test_causal_ema_trend_gate_and_disabled_sentinels(self):
+        self.assertEqual(ema_step(None, 10.0, 12), 10.0)
+        self.assertAlmostEqual(ema_step(10.0, 11.3, 12), 10.2, places=6)
+        self.assertIsNone(dual_ema_trend_pct(None, 1.0))
+        self.assertIsNone(dual_ema_trend_pct(1.0, 0.0))
+        self.assertAlmostEqual(dual_ema_trend_pct(1.05, 1.0), 5.0, places=6)
+
+        # Disabled sentinels (None or <= -99) are strict no-ops
+        for off in (None, TREND_GATE_OFF, -100.0):
+            self.assertTrue(trend_gate_allows_entry(None, off))
+            self.assertTrue(trend_gate_allows_entry(-50.0, off))
+            self.assertFalse(trend_gate_should_pull_bid(None, off))
+            self.assertFalse(trend_gate_should_pull_bid(-50.0, off))
+
+        # Active gate fails closed on None and uses hysteresis on resting-bid pull
+        self.assertFalse(trend_gate_allows_entry(None, 0.5))
+        self.assertFalse(trend_gate_allows_entry(0.49, 0.5))
+        self.assertTrue(trend_gate_allows_entry(0.5, 0.5))
+        self.assertFalse(trend_gate_should_pull_bid(0.30, 0.5))  # Within 0.25% hysteresis band
+        self.assertTrue(trend_gate_should_pull_bid(0.24, 0.5))
+
+    def test_causal_supertrend_step_and_gates(self):
+        # Disabled sentinels (None or <= 0) never block entry or force exit
+        for off in (None, 0.0, -1.5):
+            self.assertTrue(supertrend_allows_entry(None, off))
+            self.assertTrue(supertrend_allows_entry(False, off))
+            self.assertFalse(supertrend_should_exit(None, off))
+            self.assertFalse(supertrend_should_exit(False, off))
+
+        self.assertFalse(supertrend_allows_entry(None, 1.5))
+        self.assertFalse(supertrend_allows_entry(False, 1.5))
+        self.assertTrue(supertrend_allows_entry(True, 1.5))
+        self.assertFalse(supertrend_should_exit(None, 1.5))
+        self.assertFalse(supertrend_should_exit(True, 1.5))
+        self.assertTrue(supertrend_should_exit(False, 1.5))
+
+        # Causal Wilder-ATR SuperTrend stays BULL on steady climb, flips BEAR on breakdown, then back to BULL
+        st = None
+        for i in range(SUPERTREND_PERIOD + 2):
+            p = 1.0 + i * 0.02
+            st = supertrend_step(st, p * 1.01, p * 0.99, p, period=SUPERTREND_PERIOD, mult=1.5)
+        self.assertEqual(st["dir"], "BULL")
+        self.assertEqual(st["count"], SUPERTREND_PERIOD + 2)
+        st = supertrend_step(st, 1.20, 0.90, 0.92, period=SUPERTREND_PERIOD, mult=1.5)
+        self.assertEqual(st["dir"], "BEAR")
+        st = supertrend_step(st, 1.60, 1.30, 1.55, period=SUPERTREND_PERIOD, mult=1.5)
+        self.assertEqual(st["dir"], "BULL")
 
 
 class TestScreener(unittest.TestCase):

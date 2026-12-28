@@ -162,6 +162,17 @@ class TestLock(unittest.TestCase):
         for bad in ({"effective_ratio": None}, {"support_wall_ratio": None}, {"air_pocket_risk": None},
                     {"asym_pass": False}, {"hard_bans": ["x"]}):
             self.assertTrue(entry_blocks(params, {**row, **bad}))
+        # Disabled indicator sentinels never block
+        self.assertEqual(entry_blocks({**params, "min_trend_pct": -100.0, "supertrend_mult": 0.0}, row), [])
+        # Enabled indicator gates fail closed on missing/unwarmed or bearish data
+        st_params = {**params, "supertrend_mult": 1.5}
+        self.assertTrue(entry_blocks(st_params, row))
+        self.assertTrue(entry_blocks(st_params, {**row, "supertrend_bull": False}))
+        self.assertEqual(entry_blocks(st_params, {**row, "supertrend_bull": True}), [])
+        tr_params = {**params, "min_trend_pct": 0.5}
+        self.assertTrue(entry_blocks(tr_params, row))
+        self.assertTrue(entry_blocks(tr_params, {**row, "ema_trend_pct": 0.2}))
+        self.assertEqual(entry_blocks(tr_params, {**row, "ema_trend_pct": 0.5}), [])
 
 
 if __name__ == "__main__":

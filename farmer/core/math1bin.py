@@ -261,6 +261,127 @@ def evaluate_limits(
             )
     return False, ""
 
+
+TREND_GATE_OFF = -99.0
+TREND_EMA_FAST_BARS = 12
+TREND_EMA_SLOW_BARS = 36
+TREND_PULL_HYSTERESIS_PCT = 0.25
+
+
+def ema_step(prev: float | None, price: float, period: int) -> float:
+    """Single causal EMA update step."""
+    if prev is None or period <= 1:
+        return float(price)
+    k = 2.0 / (period + 1)
+    return float(price) * k + float(prev) * (1.0 - k)
+
+
+def dual_ema_trend_pct(ema_fast: float | None, ema_slow: float | None) -> float | None:
+    """Percent spread between fast and slow EMA; positive in uptrends, negative in bleeds/dumps."""
+    if ema_fast is None or ema_slow is None or ema_slow <= 0.0:
+        return None
+    return 100.0 * (ema_fast - ema_slow) / ema_slow
+
+
+def trend_gate_allows_entry(trend_pct: float | None, min_trend_pct: float | None) -> bool:
+    """Allow opening a new BID_SOL position only when trend meets threshold (<= -99 disables gate)."""
+    if min_trend_pct is None or min_trend_pct <= TREND_GATE_OFF:
+        return True
+    if trend_pct is None:
+        return False
+    return trend_pct >= min_trend_pct
+
+
+def trend_gate_should_pull_bid(
+    trend_pct: float | None,
+    min_trend_pct: float | None,
+    *,
+    hysteresis_pct: float = TREND_PULL_HYSTERESIS_PCT,
+) -> bool:
+    """Pull an unfilled resting SOL bid when trend breaks below threshold minus hysteresis."""
+    if min_trend_pct is None or min_trend_pct <= TREND_GATE_OFF:
+        return False
+    if trend_pct is None:
+        return False
+    return trend_pct < (min_trend_pct - hysteresis_pct)
+
+
+SUPERTREND_PERIOD = 10
+
+
+def supertrend_step(
+    state: dict | None,
+    high: float,
+    low: float,
+    close: float,
+    *,
+    period: int = SUPERTREND_PERIOD,
+    mult: float = 3.0,
+) -> dict:
+    """Single causal Wilder-ATR SuperTrend step (no future-bar ATR seed)."""
+    h, lo, c = float(high), float(low), float(close)
+    p = max(1, int(period))
+    if state is None:
+        tr = max(0.0, h - lo)
+        hl2 = (h + lo) / 2.0
+        return {
+            "count": 1,
+            "tr_sum": tr,
+            "atr": tr,
+            "upper": hl2 + mult * tr,
+            "lower": hl2 - mult * tr,
+            "prev_close": c,
+            "dir": "BULL",
+        }
+    prev_c = float(state["prev_close"])
+    tr = max(h - lo, abs(h - prev_c), abs(lo - prev_c))
+    count = int(state["count"]) + 1
+    if count <= p:
+        tr_sum = float(state["tr_sum"]) + tr
+        atr = tr_sum / count
+    else:
+        tr_sum = float(state["tr_sum"])
+        atr = (float(state["atr"]) * (p - 1) + tr) / p
+    hl2 = (h + lo) / 2.0
+    basic_u = hl2 + mult * atr
+    basic_l = hl2 - mult * atr
+    prev_u = float(state["upper"])
+    prev_l = float(state["lower"])
+    upper = basic_u if (basic_u < prev_u or prev_c > prev_u) else prev_u
+    lower = basic_l if (basic_l > prev_l or prev_c < prev_l) else prev_l
+    if state["dir"] == "BULL":
+        direction = "BEAR" if c < lower else "BULL"
+    else:
+        direction = "BULL" if c > upper else "BEAR"
+    return {
+        "count": count,
+        "tr_sum": tr_sum,
+        "atr": atr,
+        "upper": upper,
+        "lower": lower,
+        "prev_close": c,
+        "dir": direction,
+    }
+
+
+def supertrend_allows_entry(is_bull: bool | None, supertrend_mult: float | None) -> bool:
+    """Allow opening a new BID_SOL position only when SuperTrend is BULL (<= 0 disables)."""
+    if supertrend_mult is None or supertrend_mult <= 0.0:
+        return True
+    if is_bull is None:
+        return False
+    return bool(is_bull)
+
+
+def supertrend_should_exit(is_bull: bool | None, supertrend_mult: float | None) -> bool:
+    """Exit any open position immediately when SuperTrend flips to BEAR (<= 0 disables)."""
+    if supertrend_mult is None or supertrend_mult <= 0.0:
+        return False
+    if is_bull is None:
+        return False
+    return not bool(is_bull)
+
+
 def microstructure(pool, dex, chain, cfg, capital, now):
     """Compute observed features and a one-hour sensitivity at the proposed SOL size."""
     import math
