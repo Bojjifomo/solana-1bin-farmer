@@ -5,11 +5,15 @@ import random
 import unittest
 from dataclasses import replace
 
+from unittest import mock
+
 from farmer.core.backtester import replay_tape
 from farmer.core.engine import FarmerEngine, FarmerTask
-from farmer.core.paper_sim import (BIN_ARRAY_RENT_SOL, CostModel, INPUT_ONLY, ONLY_Y, Observation, PaperCycle,
-                                   bin_array_rent, bin_from_anchor, crossing_fill, detect_oor, exit_quote,
-                                   fee_asset, observation_from_chain, quote_price_sol)
+from farmer.core.paper_sim import (BIN_ARRAY_RENT_SOL, CostModel, INPUT_ONLY, ONLY_Y, OOR_POLICIES, PROFIT_EXIT_MODES,
+                                   Observation, PaperCycle, bin_array_rent, bin_from_anchor, crossing_fill,
+                                   detect_oor, exit_quote, fee_asset, is_bear_trend, is_peak_drawdown, is_risk_exit,
+                                   observation_from_chain, oor_policy_rules, profit_exit_rules, quote_price_sol,
+                                   reentry_cooldown_sec, update_trend_ema)
 
 T0 = 1_800_000_000.0
 STEP = 100
@@ -284,6 +288,115 @@ class TestCoordinates(unittest.TestCase):
             price *= 0.99
             bin_id = bin_from_anchor(price, 1.0, 0, 250)
         self.assertEqual(bin_id, -16)
+
+
+class TestLabStrategyPrimitives(unittest.TestCase):
+    def test_asymmetric_oor_policy_and_recenter_ask_down_flips(self):
+        self.assertIn("asym_b1_a3", OOR_POLICIES)
+        self.assertEqual(oor_policy_rules({"oor_policy": "asym_b1_a3"}), (2, 1, 3, True))
+        self.assertEqual(oor_policy_rules({"oor_policy": "asym_b1_hold"}), (2, 1, None, True))
+        self.assertEqual(oor_policy_rules({"min_oos_bins": 2}), (2, 2, 2, False))
+
+        self.assertIsNone(detect_oor("BID_SOL", -1, -1, -1, 2, 1, recenter_bid_bins=1, recenter_ask_bins=3))
+        self.assertEqual(detect_oor("BID_SOL", -2, -1, -1, 2, 1, recenter_bid_bins=1, recenter_ask_bins=3), "TO_ASK")
+        self.assertEqual(detect_oor("BID_SOL", 1, -1, -1, 2, 1, recenter_bid_bins=1, recenter_ask_bins=3), "RECENTER_BID")
+        self.assertIsNone(detect_oor("ASK_TOKEN", -2, 1, 1, 2, 1, recenter_bid_bins=1, recenter_ask_bins=3))
+        self.assertEqual(detect_oor("ASK_TOKEN", -3, 1, 1, 2, 1, recenter_bid_bins=1, recenter_ask_bins=3), "RECENTER_ASK")
+        self.assertIsNone(detect_oor("ASK_TOKEN", -20, 1, 1, 2, 1, recenter_bid_bins=1, recenter_ask_bins=None))
+
+        cycle = opened(oor_policy="asym_b1_a3", max_consecutive_down_flips=2)
+        self.assertEqual(cycle.step(obs(25, -1), CostModel()), "hold")
+        self.assertEqual(cycle.step(obs(35, -2), CostModel()), "rebalance_requested")
+        self.assertEqual(cycle.step(obs(48, -2), CostModel()), "rebalanced_to_ask")
+        self.assertEqual((cycle.bins[0]["id"], cycle.down_flips), (-1, 1))
+        self.assertEqual(cycle.step(obs(60, -4), CostModel()), "hold")
+        self.assertEqual(cycle.step(obs(70, -5), CostModel()), "rebalance_requested")
+        self.assertEqual(cycle.step(obs(83, -5), CostModel()), "rebalanced_to_ask")
+        self.assertEqual(cycle.down_flips, 2)
+        self.assertEqual(cycle.step(obs(95, -5), CostModel()), "close_requested")
+        self.assertIn("Anti-freefall", cycle.pending_leg["reason"])
+
+        legacy = opened(min_oos_bins=1, max_consecutive_down_flips=2)
+        self.assertEqual(legacy.step(obs(25, -2), CostModel()), "rebalance_requested")
+        self.assertEqual(legacy.step(obs(38, -2), CostModel()), "rebalanced_to_ask")
+        self.assertEqual(legacy.step(obs(50, -3), CostModel()), "rebalance_requested")
+        self.assertEqual(legacy.step(obs(63, -3), CostModel()), "rebalanced_to_ask")
+        self.assertEqual(legacy.down_flips, 1)
+
+    def test_causal_ema_bear_trend_exit(self):
+        self.assertEqual(update_trend_ema(None, 0.0, 1.0, 100.0, 30.0), 1.0)
+        decayed = update_trend_ema(1.0, 100.0, 0.5, 1900.0, 30.0)
+        self.assertTrue(0.6 < decayed < 0.7)
+        self.assertTrue(is_bear_trend(0.81, 1.0, 18.0))
+        self.assertFalse(is_bear_trend(0.83, 1.0, 18.0))
+        for disabled in (None, 0.0, 100.0, 120.0):
+            self.assertFalse(is_bear_trend(0.1, 1.0, disabled))
+
+        cycle = opened(ema_window_min=30.0, bear_ema_drop_pct=18.0, stop_loss_pct=-90.0)
+        self.assertEqual(cycle.step(obs(25, -25), CostModel()), "close_requested")
+        self.assertIn("Bear trend breakdown", cycle.pending_leg["reason"])
+        self.assertEqual(cycle.step(obs(38, -25), CostModel()), "closed")
+        self.assertTrue(is_risk_exit(cycle.close_reason))
+
+    def test_sol_tp_adapt120_gates_profit_disables_tsl_and_adapts_cooldown(self):
+        self.assertIn("sol_tp_adapt120", PROFIT_EXIT_MODES)
+        params = {"profit_exit_mode": "sol_tp_adapt120", "trailing_stop_trigger_pct": 10.0, "trailing_stop_drop_pct": 5.0}
+        self.assertEqual(profit_exit_rules(params), (True, None, None))
+        self.assertEqual(reentry_cooldown_sec(params, 3600.0, 0.05, "TP hit (+205.0% >= 200.0%)"), 60.0)
+        self.assertEqual(reentry_cooldown_sec(params, 3600.0, 0.01, "Bear trend breakdown (-19.0% vs 30m EMA)"), 7200.0)
+        self.assertEqual(reentry_cooldown_sec(params, 3600.0, -0.05, "SL hit (-10.5% <= -10.0%)"), 7200.0)
+        self.assertEqual(reentry_cooldown_sec({"profit_exit_mode": "mtm_tsl5"}, 3600.0, -0.05, "SL hit"), 3600.0)
+
+        # Profit exit is gated while principal is still held in tokens, then fires once converted back to SOL.
+        gated = opened(profit_exit_mode="sol_tp_adapt120", take_profit_pct=2.0, offset=3, rebalance_delay_sec=0)
+        self.assertEqual(gated.step(obs(25, -4), CostModel()), "rebalance_requested")
+        self.assertEqual(gated.step(obs(38, -4), CostModel()), "rebalanced_to_ask")
+        self.assertEqual(gated.step(obs(50, -2), CostModel()), "hold")
+        self.assertEqual(gated.step(obs(60, 0), CostModel()), "close_requested")
+        self.assertIn("TP hit", gated.pending_leg["reason"])
+
+        # Trailing stop-loss fires under mtm_tsl5 but stays disabled under sol_tp_adapt120.
+        common = dict(take_profit_pct=200.0, trailing_stop_trigger_pct=1.0, trailing_stop_drop_pct=0.5,
+                      rebalance_delay_sec=600)
+        mtm = opened(profit_exit_mode="mtm_tsl5", **common)
+        adapt = opened(profit_exit_mode="sol_tp_adapt120", **common)
+        for ts, active in ((25, -2), (35, 30)):
+            mtm.step(obs(ts, active), CostModel())
+            adapt.step(obs(ts, active), CostModel())
+        self.assertEqual(mtm.step(obs(45, 0), CostModel()), "close_requested")
+        self.assertIn("TSL hit", mtm.pending_leg["reason"])
+        self.assertEqual(adapt.step(obs(45, 0), CostModel()), "hold")
+
+    def test_peak_drawdown_rule_and_disabled_at_100(self):
+        self.assertTrue(is_peak_drawdown(8.0, 20.0, 10.0))
+        self.assertFalse(is_peak_drawdown(9.0, 20.0, 10.0))
+        for disabled in (None, 0.0, 100.0, 150.0):
+            self.assertFalse(is_peak_drawdown(-50.0, 20.0, disabled))
+
+        active_dd = opened(peak_dd_pct=10.0, rebalance_delay_sec=600)
+        disabled_dd = opened(peak_dd_pct=100.0, rebalance_delay_sec=600)
+        for cycle in (active_dd, disabled_dd):
+            cycle.step(obs(25, -2), CostModel())
+        self.assertEqual(active_dd.step(obs(35, -15), CostModel()), "close_requested")
+        self.assertIn("Peak drawdown cut", active_dd.pending_leg["reason"])
+        self.assertEqual(disabled_dd.step(obs(35, -15), CostModel()), "oor_waiting")
+
+    def test_lab_strategy_replay_tape_agreement(self):
+        lab_params = {
+            "oor_policy": "asym_b1_a3", "take_profit_pct": 200.0, "max_hold_hours": 24.0,
+            "ema_window_min": 30.0, "bear_ema_drop_pct": 18.0, "profit_exit_mode": "sol_tp_adapt120",
+            "peak_dd_pct": 100.0, "max_consecutive_down_flips": 5, "stop_loss_pct": -10.0,
+        }
+        with mock.patch.dict("farmer.tests.test_paper_sim.PARAMS", **lab_params):
+            for label in ("1.0", "1.5"):
+                costs = CostModel.from_config({}, label)
+                for seed in range(10):
+                    with self.subTest(label=label, seed=seed):
+                        cycle = walk(seed, costs, steps=120)
+                        self.assertEqual(cycle.status, "CLOSED")
+                        report = replay_tape(cycle.fills)
+                        self.assertEqual(report["status"], "scored", report)
+                        self.assertAlmostEqual(report["cycles"][0]["net_sol"], cycle.net_sol, delta=1e-8)
 
 
 if __name__ == "__main__":

@@ -171,9 +171,85 @@ class TestArena(ArenaCase):
     def test_params_are_validated(self):
         base = built_in_presets(self.cfg)["A"]["params"]
         for bad in ({"bins": 9}, {"bins": 1.5}, {"stop_loss_pct": 5}, {"stop_loss_pct": float("nan")}, {"nope": 1},
-                    {"max_hold_hours": None}, {"refuse_air_pocket": "yes"}, {"crowding_drop_pct": 0}):
+                    {"max_hold_hours": None}, {"refuse_air_pocket": "yes"}, {"crowding_drop_pct": 0},
+                    {"oor_policy": "invalid"}, {"oor_policy": ""}, {"profit_exit_mode": "invalid"},
+                    {"profit_exit_mode": None}, {"bear_ema_drop_pct": 0}, {"bear_ema_drop_pct": 101},
+                    {"peak_dd_pct": 0}, {"peak_dd_pct": 101}, {"ema_window_min": 4}, {"ema_window_min": 241},
+                    {"ema_window_min": None}, {"ema_window_min": "", "bear_ema_drop_pct": 18}):
             with self.assertRaises(ValueError, msg=str(bad)):
                 clean_params(bad, base)
+
+    def test_preset_d_accepts_lab_strategy_while_defaults_stay_neutral(self):
+        presets = built_in_presets(self.cfg)
+        for pid in ("A", "B", "C", "D"):
+            p = presets[pid]["params"]
+            self.assertIsNone(p["oor_policy"])
+            self.assertEqual(p["profit_exit_mode"], "mtm_tsl5")
+            self.assertEqual(p["bear_ema_drop_pct"], 100.0)
+            self.assertEqual(p["peak_dd_pct"], 100.0)
+            self.assertEqual(p["ema_window_min"], 30.0)
+            self.assertEqual(p["max_hold_hours"], 4.0)
+        lab = {"oor_policy": "asym_b1_a3", "take_profit_pct": 200, "max_hold_hours": 24,
+               "bear_ema_drop_pct": 18, "profit_exit_mode": "sol_tp_adapt120", "peak_dd_pct": 100}
+        custom = self.arena.edit_control(lab, self.cfg, "Lab")
+        self.assertEqual((custom["strategy_id"], custom["custom"]), ("Dv2", True))
+        for k, v in lab.items():
+            self.assertEqual(custom["params"][k], v)
+
+    def test_adaptive_loss_and_win_cooldowns_persist_for_preset_d(self):
+        self.arena.edit_control(
+            {"oor_policy": "asym_b1_a3", "take_profit_pct": 200, "max_hold_hours": 24,
+             "bear_ema_drop_pct": 18, "profit_exit_mode": "sol_tp_adapt120", "peak_dd_pct": 100},
+            self.cfg, "Lab",
+        )
+        self.tick()
+        for active in (0, -3, -4, -20, -30, -30):
+            self.arena.feed.active["POOL"] = active
+            self.tick()
+        self.assertEqual(self.arena.cycles, [])
+        self.assertEqual(len(self.arena.journal.arena_cycles()), 8)
+        self.arena = self.make()
+        self.arena.feed.active["POOL"] = 0
+        self.tick(dt=3700)
+        self.assertEqual({c.strategy_id for c in self.arena.cycles}, {"Av1", "Bv1", "Cv1"})
+        self.tick(dt=3600)
+        self.assertIn("Dv2", {c.strategy_id for c in self.arena.cycles})
+
+    def test_adaptive_win_cooldown_reenters_after_60s(self):
+        self.cfg["farmer"]["rebalance_delay_sec"] = 600
+        self.arena.edit_control(
+            {"profit_exit_mode": "sol_tp_adapt120", "take_profit_pct": 1.0, "rebalance_delay_sec": 600},
+            self.cfg, "FastWin",
+        )
+        self.tick()
+        self.tick()
+        self.arena.feed.active["POOL"] = -2
+        self.tick()
+        self.arena.feed.active["POOL"] = 0
+        self.tick()
+        self.tick()
+        self.assertNotIn("Dv2", {c.strategy_id for c in self.arena.cycles})
+        self.assertGreater(self.arena.last_outcome["Dv2:1.0:MINT"], 0.0)
+        self.assertIn("TP hit", self.arena.last_reason["Dv2:1.0:MINT"])
+        self.tick(dt=30)
+        self.assertNotIn("Dv2", {c.strategy_id for c in self.arena.cycles})
+        self.tick(dt=35)
+        self.assertIn("Dv2", {c.strategy_id for c in self.arena.cycles})
+
+    def test_bear_trend_blocks_preset_d_entry_until_recovery(self):
+        self.arena.edit_control(
+            {"bear_ema_drop_pct": 18.0, "ema_window_min": 30.0, "min_wall_ratio": 1.5},
+            self.cfg, "BearGate",
+        )
+        self.arena.feed.active["POOL"] = 0
+        self.tick([row(support_wall_ratio=1.0)])
+        self.assertEqual({c.strategy_id for c in self.arena.cycles}, {"Bv1"})
+        self.arena.feed.active["POOL"] = -25
+        self.tick([row(support_wall_ratio=2.0)])
+        self.assertEqual({c.strategy_id for c in self.arena.cycles}, {"Av1", "Bv1", "Cv1"})
+        self.arena.feed.active["POOL"] = 0
+        self.tick([row(support_wall_ratio=2.0)])
+        self.assertIn("Dv2", {c.strategy_id for c in self.arena.cycles})
 
     def test_lock_needs_the_current_version_and_never_edits_settings(self):
         self.arena.publish(self.cfg)
@@ -184,6 +260,55 @@ class TestArena(ArenaCase):
         entry = self.arena.lock_strategy("Av1", self.cfg, True, "long enough reason")
         self.assertEqual(entry["status_at_lock"], "NOT_ENOUGH_DATA")
         self.assertFalse((self.dir / "settings.json").exists())
+
+    def test_lock_refuses_paper_only_lab_rules(self):
+        for patch in ({"oor_policy": "asym_b1_a3"}, {"profit_exit_mode": "sol_tp_adapt120"},
+                      {"bear_ema_drop_pct": 18.0}, {"peak_dd_pct": 15.0}):
+            custom = self.arena.edit_control(patch, self.cfg, "LabOnly")
+            with self.assertRaisesRegex(ValueError, "paper-only", msg=str(patch)):
+                self.arena.lock_strategy(custom["strategy_id"], self.cfg, True, "long enough reason")
+            self.assertIsNone(self.arena.lock_store.view()["current"])
+            self.arena.edit_control(None, self.cfg)
+        neutral = self.arena.presets["D"]
+        entry = self.arena.lock_strategy(neutral["strategy_id"], self.cfg, True, "long enough reason")
+        self.assertEqual(entry["strategy_id"], neutral["strategy_id"])
+
+    def test_upgrade_preserves_versions_and_locks_for_all_presets(self):
+        self.arena.publish(self.cfg)
+        self.arena.lock_strategy("Av1", self.cfg, True, "long enough reason")
+        saved = json.loads(self.arena.path.read_text(encoding="utf-8"))
+        for pid in ("A", "B", "C", "D"):
+            for key in ("ema_window_min", "bear_ema_drop_pct", "peak_dd_pct", "profit_exit_mode", "oor_policy"):
+                saved["presets"][pid]["params"].pop(key, None)
+        self.arena.path.write_text(json.dumps(saved), encoding="utf-8")
+        self.arena = self.make()
+        snap = self.arena.publish(self.cfg)
+        self.assertEqual([p["strategy_id"] for p in snap["presets"]], ["Av1", "Bv1", "Cv1", "Dv1"])
+        for p in snap["presets"]:
+            self.assertEqual(p["params"]["ema_window_min"], 30.0)
+            self.assertEqual(p["params"]["bear_ema_drop_pct"], 100.0)
+            self.assertEqual(p["params"]["peak_dd_pct"], 100.0)
+            self.assertEqual(p["params"]["profit_exit_mode"], "mtm_tsl5")
+            self.assertIsNone(p["params"]["oor_policy"])
+        self.assertEqual(self.arena.lock_store.view()["current"]["strategy_id"], "Av1")
+
+    def test_upgraded_custom_preset_d_without_new_keys_still_saves(self):
+        self.arena.edit_control({"stop_loss_pct": -7}, self.cfg, "Legacy")
+        saved = json.loads(self.arena.path.read_text(encoding="utf-8"))
+        for key in ("ema_window_min", "bear_ema_drop_pct", "peak_dd_pct", "profit_exit_mode", "oor_policy"):
+            saved["presets"]["D"]["params"].pop(key, None)
+        self.arena.path.write_text(json.dumps(saved), encoding="utf-8")
+        self.arena = self.make()
+        self.arena.sync_presets(self.cfg)
+        self.assertEqual((self.arena.presets["D"]["strategy_id"], self.arena.presets["D"]["custom"]), ("Dv2", True))
+        ui_neutral = {"stop_loss_pct": -7, "bear_ema_drop_pct": 100, "peak_dd_pct": 100,
+                      "oor_policy": None, "profit_exit_mode": "mtm_tsl5"}
+        with self.assertRaisesRegex(ValueError, "No change"):
+            self.arena.edit_control(ui_neutral, self.cfg, "Custom")
+        updated = self.arena.edit_control({**ui_neutral, "stop_loss_pct": -8}, self.cfg, "Custom")
+        self.assertEqual((updated["strategy_id"], updated["params"]["stop_loss_pct"]), ("Dv3", -8.0))
+        self.assertEqual(updated["params"]["profit_exit_mode"], "mtm_tsl5")
+        self.assertEqual(updated["params"]["ema_window_min"], 30.0)
 
 
 class TestLiveFeed(unittest.TestCase):

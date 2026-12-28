@@ -27,6 +27,25 @@ BINS_PER_ARRAY = 70
 BIN_ARRAY_RENT_SOL = 0.07143744  # @meteora-ag/dlmm BIN_ARRAY_FEE, never refunded to the LP
 DUST_SOL = 1e-6
 INPUT_ONLY, ONLY_Y = 0, 1        # @meteora-ag/dlmm CollectFeeMode
+PROFIT_EXIT_MODES = (
+    "mtm_tsl5",
+    "mtm_tp_only",
+    "sol_tsl5",
+    "sol_tsl10",
+    "sol_tp_only",
+    "sol_tp_fastwin",
+    "sol_tp_adapt120",
+    "sol_tp_adapt180",
+    "sol_tp_adapt240",
+)
+OOR_POLICIES = (
+    "sym_1",
+    "sym_2",
+    "asym_b1_a3",
+    "asym_b1_a4",
+    "asym_b1_a6",
+    "asym_b1_hold",
+)
 
 # Flags that make a finished cycle unusable as evidence. Other flags are informational.
 EXCLUDING_FLAGS = frozenset({
@@ -189,6 +208,75 @@ def bin_from_anchor(price: float, anchor_price: float, anchor_bin: int, bin_step
     return anchor_bin + round(math.log(price / anchor_price) / math.log1p(bin_step_bps / 10_000))
 
 
+def update_trend_ema(ema: float | None, last_ts: float, price: float, ts: float, window_min: float) -> float:
+    """Causal time-weighted EMA of SOL price. Works cleanly on regular or irregular tick spacing."""
+    if ema is None or ema <= 0 or window_min <= 0 or last_ts <= 0 or ts <= last_ts:
+        return price
+    alpha = 1.0 - math.exp(-(ts - last_ts) / (window_min * 60.0))
+    return ema + alpha * (price - ema)
+
+
+def is_bear_trend(price: float, ema: float | None, bear_ema_drop_pct: float | None) -> bool:
+    """True when price is at least `bear_ema_drop_pct` % below its causal EMA. >= 100 or <= 0/None disables."""
+    if bear_ema_drop_pct is None or bear_ema_drop_pct <= 0 or bear_ema_drop_pct >= 100 or not ema or ema <= 0:
+        return False
+    return 100.0 * (1.0 - price / ema) >= bear_ema_drop_pct
+
+
+def is_peak_drawdown(pnl_pct: float, peak_pnl_pct: float, peak_dd_pct: float | None) -> bool:
+    """True when cycle equity has dropped >= `peak_dd_pct` % from its peak equity. >= 100 or <= 0/None disables."""
+    if peak_dd_pct is None or peak_dd_pct <= 0 or peak_dd_pct >= 100:
+        return False
+    peak_base = 100.0 + max(0.0, peak_pnl_pct)
+    if peak_base <= 0:
+        return False
+    return 100.0 * (max(0.0, peak_pnl_pct) - pnl_pct) / peak_base >= peak_dd_pct
+
+
+def is_risk_exit(close_reason: str | None) -> bool:
+    """True when a cycle closed due to a defensive risk/trend stop rather than a clean profit harvest."""
+    reason = str(close_reason or "")
+    return reason.startswith(("SL hit", "Bear trend", "Peak drawdown", "Anti-freefall", "crowding_exit"))
+
+
+def profit_exit_rules(params: dict[str, Any]) -> tuple[bool, float | None, float | None]:
+    """Resolve (sol_only_profit_exit, tsl_trigger_pct, tsl_drop_pct) from cycle params."""
+    mode = params.get("profit_exit_mode")
+    trig = params.get("trailing_stop_trigger_pct")
+    drop = params.get("trailing_stop_drop_pct")
+    if mode == "mtm_tp_only":
+        return False, None, None
+    if mode == "sol_tsl5":
+        return True, trig, drop
+    if mode == "sol_tsl10":
+        return True, trig, 10.0 if drop is not None else None
+    if mode in ("sol_tp_only", "sol_tp_fastwin", "sol_tp_adapt120", "sol_tp_adapt180", "sol_tp_adapt240"):
+        return True, None, None
+    return False, trig, drop
+
+
+def reentry_cooldown_sec(
+    params: dict[str, Any],
+    base_cooldown_sec: float,
+    last_net_sol: float | None,
+    last_reason: str | None = None,
+) -> float:
+    """Outcome-adaptive re-entry cooldown: fast re-entry after clean wins, extended cooldown after losses/risk exits."""
+    if last_net_sol is None:
+        return base_cooldown_sec
+    mode = params.get("profit_exit_mode")
+    clean_win = last_net_sol > 0 and not is_risk_exit(last_reason)
+    if mode == "sol_tp_fastwin":
+        return 60.0 if clean_win else base_cooldown_sec
+    if mode == "sol_tp_adapt120":
+        return 60.0 if clean_win else max(base_cooldown_sec, 120.0 * 60.0)
+    if mode == "sol_tp_adapt180":
+        return 60.0 if clean_win else max(base_cooldown_sec, 180.0 * 60.0)
+    if mode == "sol_tp_adapt240":
+        return 60.0 if clean_win else max(base_cooldown_sec, 240.0 * 60.0)
+    return base_cooldown_sec
+
+
 def fee_asset(side: str, fee_mode: int | None, sol_is_x: bool) -> str:
     """Asset the LP receives. `side` is the LP's side: `buy` means the pool took tokens in.
 
@@ -199,19 +287,58 @@ def fee_asset(side: str, fee_mode: int | None, sol_is_x: bool) -> str:
     return "tok" if side == "buy" else "sol"
 
 
-def detect_oor(side: str, active: int, lower: int, upper: int, min_oos_bins: int, offset: int = 1) -> str | None:
+def oor_policy_rules(params: dict[str, Any]) -> tuple[int, int, int | None, bool]:
+    """Resolve (flip_bins, recenter_bid_bins, recenter_ask_bins, count_recenter_ask).
+
+    `recenter_ask_bins=None` disables chasing ASK_TOKEN downward on pullbacks.
+    When `oor_policy` is unset or `sym_*`, preserves legacy symmetric `min_oos_bins` behavior.
+    """
+    policy = params.get("oor_policy")
+    if policy == "sym_1":
+        return 1, 1, 1, False
+    if policy == "sym_2":
+        return 2, 2, 2, False
+    if policy == "asym_b1_a3":
+        return 2, 1, 3, True
+    if policy == "asym_b1_a4":
+        return 2, 1, 4, True
+    if policy == "asym_b1_a6":
+        return 2, 1, 6, True
+    if policy == "asym_b1_hold":
+        return 2, 1, None, True
+    base = max(1, int(params.get("min_oos_bins", 1)))
+    return base, base, base, False
+
+
+def detect_oor(
+    side: str,
+    active: int,
+    lower: int,
+    upper: int,
+    min_oos_bins: int,
+    offset: int = 1,
+    *,
+    recenter_bid_bins: int | None = None,
+    recenter_ask_bins: int | None = -1,
+) -> str | None:
     """Same rule the live engine uses, so a locked preset keeps its meaning.
 
     `offset` is how many bins away from the active bin the position was placed. Live always uses 1.
+    `recenter_bid_bins` / `recenter_ask_bins` allow asymmetric recentering; `-1` inherits `min_oos_bins`,
+    and `recenter_ask_bins=None` holds ASK_TOKEN without chasing downward.
     """
     shift = max(1, min_oos_bins)
+    bid_shift = shift if recenter_bid_bins is None else max(1, recenter_bid_bins)
+    ask_shift = shift if recenter_ask_bins == -1 else (None if recenter_ask_bins is None else max(1, recenter_ask_bins))
     if side == "BID_SOL":
         if active <= lower - (shift - 1):
             return "TO_ASK"
-        return "RECENTER_BID" if active >= upper + offset + shift else None
+        return "RECENTER_BID" if active >= upper + offset + bid_shift else None
     if active >= upper + (shift - 1):
         return "TO_BID"
-    return "RECENTER_ASK" if active <= lower - offset - shift else None
+    if ask_shift is None:
+        return None
+    return "RECENTER_ASK" if active <= lower - offset - ask_shift else None
 
 
 def wall_metrics(obs: Observation) -> dict[str, Any]:
@@ -333,6 +460,8 @@ class PaperCycle:
     placed_offset: int = 1
     oor_since: float | None = None
     peak_pnl_pct: float = 0.0
+    trend_ema: float | None = None
+    trend_ts: float = 0.0
     share_start: float | None = None
     share_now: float | None = None
     flags: list[str] = field(default_factory=list)
@@ -421,6 +550,10 @@ class PaperCycle:
             return "none"
         gap = obs.ts - self.last_ts if self.last_ts else 0.0
         self.last_ts, self.last_price = obs.ts, obs.price
+        win = float(self.params.get("ema_window_min") or 0.0)
+        if win > 0 and obs.price > 0:
+            self.trend_ema = update_trend_ema(self.trend_ema, self.trend_ts, obs.price, obs.ts, win)
+            self.trend_ts = obs.ts
         if self.status == "PENDING_OPEN":
             return self._land_open(obs, costs)
         if gap > costs.max_gap_sec:
@@ -444,10 +577,15 @@ class PaperCycle:
 
     def _decide(self, obs: Observation, costs: CostModel, pnl_pct: float) -> str:
         p = self.params
+        sol_only, tsl_trig, tsl_drop = profit_exit_rules(p)
+        principal_in_sol = sum(b["tok"] for b in self.bins) * obs.price <= DUST_SOL
+        gate_profit = sol_only and not principal_in_sol
         close, reason = evaluate_limits(
-            pnl_pct=pnl_pct, peak_pnl_pct=self.peak_pnl_pct, take_profit_pct=p.get("take_profit_pct"),
-            stop_loss_pct=p.get("stop_loss_pct"), trailing_stop_trigger_pct=p.get("trailing_stop_trigger_pct"),
-            trailing_stop_drop_pct=p.get("trailing_stop_drop_pct"))
+            pnl_pct=pnl_pct, peak_pnl_pct=self.peak_pnl_pct,
+            take_profit_pct=None if gate_profit else p.get("take_profit_pct"),
+            stop_loss_pct=p.get("stop_loss_pct"),
+            trailing_stop_trigger_pct=None if gate_profit else tsl_trig,
+            trailing_stop_drop_pct=None if gate_profit else tsl_drop)
         held = (obs.ts - self.opened_at) / 3600
         if not close and p.get("max_hold_hours") and held >= p["max_hold_hours"]:
             close, reason = True, f"Max hold reached ({held:.1f}h)"
@@ -458,11 +596,21 @@ class PaperCycle:
                 close, reason = True, f"crowding_exit (bin share down {decline:.0f}%)"
         if not close and self.down_flips >= p.get("max_consecutive_down_flips", 5):
             close, reason = True, f"Anti-freefall cut ({self.down_flips} consecutive down flips)"
+        if not close and is_bear_trend(obs.price, self.trend_ema, p.get("bear_ema_drop_pct")):
+            drop_now = 100.0 * (1.0 - obs.price / self.trend_ema)
+            close, reason = True, f"Bear trend breakdown (-{drop_now:.1f}% vs {float(p.get('ema_window_min') or 30):g}m EMA)"
+        if not close and is_peak_drawdown(pnl_pct, self.peak_pnl_pct, p.get("peak_dd_pct")):
+            dd_now = 100.0 * (max(0.0, self.peak_pnl_pct) - pnl_pct) / (100.0 + max(0.0, self.peak_pnl_pct))
+            close, reason = True, f"Peak drawdown cut (-{dd_now:.1f}% from +{self.peak_pnl_pct:.1f}% peak)"
         if close:
             self.schedule("CLOSE", obs.ts, costs, reason)
             return "close_requested"
         lower, upper = self.bins[0]["id"], self.bins[-1]["id"]
-        move = detect_oor(self.side, obs.active_bin, lower, upper, p.get("min_oos_bins", 1), self.placed_offset)
+        flip_bins, bid_recenter, ask_recenter, _ = oor_policy_rules(p)
+        move = detect_oor(
+            self.side, obs.active_bin, lower, upper, flip_bins, self.placed_offset,
+            recenter_bid_bins=bid_recenter, recenter_ask_bins=ask_recenter,
+        )
         if move is None:
             self.oor_since = None
             return "hold"
@@ -619,10 +767,11 @@ class PaperCycle:
         self._spend(costs, 2, costs.meteora_priority_sol)
         self.fee_sol = self.fee_tok = 0.0
         self.bins = []
+        _, _, _, count_recenter_ask = oor_policy_rules(self.params)
         if to_ask and self.params.get("oor_mode") == "swap":
             self.rebalances += 1
             self.swaps += 1
-            self.down_flips += action == "TO_ASK"
+            self.down_flips += action == "TO_ASK" or (count_recenter_ask and action == "RECENTER_ASK")
             held = self._withhold(obs, tok + self.idle_tok, 2, costs)
             quote = self._sell_cost(held, obs, costs)
             self._record(obs, side="sell", tokens=held, price=obs.price, bin_id=obs.active_bin, slippage=quote["cost"])
@@ -633,7 +782,7 @@ class PaperCycle:
         arrived = self._withhold(obs, tok, 2 if to_ask else 1, costs)
         self.rebalances += 1
         if to_ask:
-            self.down_flips += action == "TO_ASK"
+            self.down_flips += action == "TO_ASK" or (count_recenter_ask and action == "RECENTER_ASK")
             deposit, self.idle_tok = arrived + self.idle_tok, 0.0
             self.idle_sol += sol
             self._place(obs, costs, "ASK_TOKEN", 0.0, deposit)

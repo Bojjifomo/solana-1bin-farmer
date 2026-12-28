@@ -178,6 +178,34 @@
               <div class="field"><label for="p_crowding_drop_pct">Keluar kalau porsi turun (%)</label><input class="input" id="p_crowding_drop_pct" type="number" step="any" min="1" max="99" /></div>
               <div class="field"><label for="p_min_effective_ratio">Min. fee ÷ bin step</label><input class="input" id="p_min_effective_ratio" type="number" step="any" min="0" /></div>
               <div class="field"><label for="p_min_wall_ratio">Min. tembok beli (×)</label><input class="input" id="p_min_wall_ratio" type="number" step="any" min="0" /></div>
+              <div class="field">
+                <label for="p_oor_policy">Aturan pindah OOR</label>
+                <select class="select" id="p_oor_policy">
+                  <option value="">Bawaan (simetris)</option>
+                  <option value="sym_1">sym_1</option>
+                  <option value="sym_2">sym_2</option>
+                  <option value="asym_b1_a3">asym_b1_a3</option>
+                  <option value="asym_b1_a4">asym_b1_a4</option>
+                  <option value="asym_b1_a6">asym_b1_a6</option>
+                  <option value="asym_b1_hold">asym_b1_hold</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="p_profit_exit_mode">Mode keluar profit</label>
+                <select class="select" id="p_profit_exit_mode">
+                  <option value="mtm_tsl5">mtm_tsl5</option>
+                  <option value="mtm_tp_only">mtm_tp_only</option>
+                  <option value="sol_tsl5">sol_tsl5</option>
+                  <option value="sol_tsl10">sol_tsl10</option>
+                  <option value="sol_tp_only">sol_tp_only</option>
+                  <option value="sol_tp_fastwin">sol_tp_fastwin</option>
+                  <option value="sol_tp_adapt120">sol_tp_adapt120</option>
+                  <option value="sol_tp_adapt180">sol_tp_adapt180</option>
+                  <option value="sol_tp_adapt240">sol_tp_adapt240</option>
+                </select>
+              </div>
+              <div class="field"><label for="p_bear_ema_drop_pct">Batas turun EMA 30m (%)</label><input class="input" id="p_bear_ema_drop_pct" type="number" step="any" min="1" max="100" /></div>
+              <div class="field"><label for="p_peak_dd_pct">Batas drawdown puncak (%)</label><input class="input" id="p_peak_dd_pct" type="number" step="any" min="1" max="100" /></div>
             </div>
             <button type="submit" class="btn">Simpan versi baru</button>
             <button type="button" class="btn" id="controlReset">Ikuti pengaturan gue</button>

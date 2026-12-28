@@ -50,6 +50,13 @@ HOLDS: dict[str, dict[str, Any]] = {
     for key, hours in (("hold-4", 4.0), ("hold-24", 24.0), ("hold-none", None))
 }
 COMPACT_AT = 400             # Fills kept per open position before the tape is folded.
+# Controlled placement and hold-time lanes stay isolated from Arena/farmer strategy overrides.
+NEUTRAL_STRATEGY: dict[str, Any] = {
+    "oor_policy": None,
+    "bear_ema_drop_pct": 100.0,
+    "peak_dd_pct": 100.0,
+    "profit_exit_mode": "mtm_tsl5",
+}
 
 
 def new_lane() -> dict[str, Any]:
@@ -135,6 +142,7 @@ class CoinLab:
             limits = {k: v for k, v in control_params(cfg).items() if k not in ("bins", "crowding_drop_pct")}
             # At 1 a bid counts as out of range on entering its bin, before it has filled or earned its fee.
             limits["min_oos_bins"] = max(2, int(limits.get("min_oos_bins") or 1))
+            limits.update(NEUTRAL_STRATEGY)
             warnings = [f"{b['label']}: {b['reason']}" for b in row.get("hard_bans") or []]
             if not rug.get("verified"):
                 warnings.append("Transfer tax is unverified and is not charged here. Check the token before going live.")
@@ -233,7 +241,7 @@ class CoinLab:
                 cycle = PaperCycle(
                     cycle_id=uuid.uuid4().hex[:12], strategy_id=f"lab:{key}", ledger=costs.label, pool=obs.pool,
                     symbol=coin["info"]["symbol"], token_mint=obs.token_mint, size_sol=coin["size_sol"],
-                    params={**coin["limits"], **params}, opened_at=obs.ts,
+                    params={**coin["limits"], **NEUTRAL_STRATEGY, **params}, opened_at=obs.ts,
                     costs=coin["costs"], lag_seed=f"{coin['id']}:hold:{lane['cycles']}" if key in HOLDS else "")
                 cycle.schedule("OPEN", obs.ts, costs)
                 lane["cycle"] = cycle

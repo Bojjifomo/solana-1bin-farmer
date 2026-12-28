@@ -218,14 +218,17 @@ function openLock(p) {
   $("#lockModal").showModal();
 }
 
-const FIELDS = ["take_profit_pct", "stop_loss_pct", "rebalance_delay_sec", "max_hold_hours", "crowding_drop_pct",
-  "min_effective_ratio", "min_wall_ratio"];
+const NUM_FIELDS = ["take_profit_pct", "stop_loss_pct", "rebalance_delay_sec", "max_hold_hours", "crowding_drop_pct",
+  "min_effective_ratio", "min_wall_ratio", "bear_ema_drop_pct", "peak_dd_pct"];
+const STR_FIELDS = ["oor_policy", "profit_exit_mode"];
+const FIELD_DEFAULTS = { bear_ema_drop_pct: 100, peak_dd_pct: 100, oor_policy: "", profit_exit_mode: "mtm_tsl5" };
 
 function hydrateControl(p) {
   // Only refill when the version changes, so typing is never overwritten by a refresh.
   if (!p || view.formVersion === p.strategy_id) return;
   view.formVersion = p.strategy_id;
-  for (const f of FIELDS) $(`#p_${f}`).value = p.params[f] ?? "";
+  for (const f of NUM_FIELDS) $(`#p_${f}`).value = p.params[f] === undefined ? (FIELD_DEFAULTS[f] ?? "") : (p.params[f] ?? "");
+  for (const f of STR_FIELDS) $(`#p_${f}`).value = p.params[f] ?? FIELD_DEFAULTS[f] ?? "";
 }
 
 async function act(path, body, message) {
@@ -266,7 +269,10 @@ export function initArena(tools) {
   });
   $("#controlForm").addEventListener("submit", e => {
     e.preventDefault();
-    const params = Object.fromEntries(FIELDS.map(f => [f, $(`#p_${f}`).value === "" ? null : Number($(`#p_${f}`).value)]));
+    const params = {
+      ...Object.fromEntries(NUM_FIELDS.map(f => [f, $(`#p_${f}`).value === "" ? null : Number($(`#p_${f}`).value)])),
+      ...Object.fromEntries(STR_FIELDS.map(f => [f, $(`#p_${f}`).value === "" ? (f === "profit_exit_mode" ? "mtm_tsl5" : null) : $(`#p_${f}`).value])),
+    };
     act("/api/arena/preset", { id: "D", name: "Custom", params }, "Preset D disimpan sebagai versi baru");
   });
   $("#controlReset").addEventListener("click", () => act("/api/arena/preset", { id: "D", params: null }, "Preset D ngikut pengaturan lu lagi"));

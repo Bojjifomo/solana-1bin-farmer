@@ -20,8 +20,9 @@ from typing import Any, Callable
 from . import api, node_bridge
 from .backtester import replay_tape
 from .journal import JournalStore
-from .paper_sim import (CostModel, Observation, PaperCycle, bin_from_anchor, finite,
-                        observation_from_chain, quote_price_sol, wall_metrics)
+from .paper_sim import (OOR_POLICIES, PROFIT_EXIT_MODES, CostModel, Observation, PaperCycle, bin_from_anchor, finite,
+                        is_bear_trend, observation_from_chain, quote_price_sol, reentry_cooldown_sec,
+                        update_trend_ema, wall_metrics)
 from .settings import atomic_write_text, clean_limits
 from .strategy_lock import StrategyLock, entry_blocks, graduate, metrics, stress_badge
 
@@ -34,7 +35,33 @@ LOST_POOL_SEC = 3600
 INT_PARAMS = {"bins": (1, 5), "rebalance_delay_sec": (0, 600), "min_oos_bins": (1, 10),
               "max_consecutive_down_flips": (1, 50)}
 FLOAT_PARAMS = {"max_hold_hours": (0.1, 72), "crowding_drop_pct": (1, 99),
-                "min_effective_ratio": (0, 50), "min_wall_ratio": (0, 1000)}
+                "min_effective_ratio": (0, 50), "min_wall_ratio": (0, 1000),
+                "ema_window_min": (5, 240), "bear_ema_drop_pct": (1, 100),
+                "peak_dd_pct": (1, 100)}
+PAPER_STRATEGY_DEFAULTS: dict[str, Any] = {
+    "ema_window_min": 30.0,
+    "bear_ema_drop_pct": 100.0,
+    "peak_dd_pct": 100.0,
+    "profit_exit_mode": "mtm_tsl5",
+    "oor_policy": None,
+}
+
+
+def paper_only_rules(params: dict[str, Any]) -> list[str]:
+    """Paper-only lab rules that FarmerEngine does not implement yet."""
+    active: list[str] = []
+    if params.get("oor_policy") is not None:
+        active.append(f"oor_policy={params['oor_policy']}")
+    mode = params.get("profit_exit_mode") or "mtm_tsl5"
+    if mode != "mtm_tsl5":
+        active.append(f"profit_exit_mode={mode}")
+    bear = finite(params.get("bear_ema_drop_pct"))
+    if bear is not None and 0 < bear < 100:
+        active.append(f"bear_ema_drop_pct={bear:g}")
+    peak_dd = finite(params.get("peak_dd_pct"))
+    if peak_dd is not None and 0 < peak_dd < 100:
+        active.append(f"peak_dd_pct={peak_dd:g}")
+    return active
 
 
 def control_params(cfg: dict[str, Any]) -> dict[str, Any]:
@@ -48,6 +75,11 @@ def control_params(cfg: dict[str, Any]) -> dict[str, Any]:
         "max_hold_hours": float(farmer.get("max_hold_hours") or 4.0),
         "crowding_drop_pct": (float(micro.get("crowding_drop_pct", 50))
                               if micro.get("crowding_exit_enabled") is True else None),
+        "ema_window_min": float(30.0 if farmer.get("ema_window_min") is None else farmer["ema_window_min"]),
+        "bear_ema_drop_pct": float(100.0 if farmer.get("bear_ema_drop_pct") is None else farmer["bear_ema_drop_pct"]),
+        "peak_dd_pct": float(100.0 if farmer.get("peak_dd_pct") is None else farmer["peak_dd_pct"]),
+        "profit_exit_mode": str(farmer.get("profit_exit_mode") or "mtm_tsl5"),
+        "oor_policy": farmer.get("oor_policy"),
         "min_effective_ratio": None, "min_wall_ratio": None, "refuse_air_pocket": False,
         **{"take_profit_pct": None, "stop_loss_pct": None, "trailing_stop_trigger_pct": None,
            "trailing_stop_drop_pct": None},
@@ -57,7 +89,9 @@ def control_params(cfg: dict[str, Any]) -> dict[str, Any]:
 
 def built_in_presets(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
     common = {"bins": 1, "min_oos_bins": 1, "max_consecutive_down_flips": 5, "max_hold_hours": 4.0,
-              "crowding_drop_pct": None, "min_effective_ratio": 1.8, "min_wall_ratio": None,
+              "crowding_drop_pct": None, "ema_window_min": 30.0, "bear_ema_drop_pct": 100.0,
+              "peak_dd_pct": 100.0, "profit_exit_mode": "mtm_tsl5", "oor_policy": None,
+              "min_effective_ratio": 1.8, "min_wall_ratio": None,
               "refuse_air_pocket": False, "take_profit_pct": 20.0, "stop_loss_pct": -10.0,
               "trailing_stop_trigger_pct": 10.0, "trailing_stop_drop_pct": 5.0, "rebalance_delay_sec": 6}
     strict = {**common, "min_wall_ratio": 1.5, "refuse_air_pocket": True}
@@ -79,8 +113,8 @@ def clean_params(patch: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
         if key not in patch:
             continue
         if patch[key] in (None, "") and key in FLOAT_PARAMS:
-            if key == "max_hold_hours":
-                raise ValueError("max_hold_hours is required")
+            if key in ("max_hold_hours", "ema_window_min"):
+                raise ValueError(f"{key} is required")
             out[key] = None
             continue
         value = finite(patch[key])
@@ -91,11 +125,27 @@ def clean_params(patch: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(patch["refuse_air_pocket"], bool):
             raise ValueError("refuse_air_pocket must be true or false")
         out["refuse_air_pocket"] = patch["refuse_air_pocket"]
+    if "profit_exit_mode" in patch:
+        if patch["profit_exit_mode"] not in PROFIT_EXIT_MODES:
+            raise ValueError(f"profit_exit_mode must be one of {', '.join(PROFIT_EXIT_MODES)}")
+        out["profit_exit_mode"] = patch["profit_exit_mode"]
+    if "oor_policy" in patch:
+        if patch["oor_policy"] is not None and patch["oor_policy"] not in OOR_POLICIES:
+            raise ValueError(f"oor_policy must be one of {', '.join(OOR_POLICIES)}")
+        out["oor_policy"] = patch["oor_policy"]
     return out
 
 
 def _digest(params: dict[str, Any]) -> str:
-    return hashlib.sha256(json.dumps(params, sort_keys=True).encode()).hexdigest()[:12]
+    # Omit neutral paper-only defaults so upgrading pre-existing presets keeps their version and history.
+    canonical = dict(params)
+    for key, default in PAPER_STRATEGY_DEFAULTS.items():
+        if key not in canonical:
+            continue
+        val = canonical[key]
+        if val == default or (key in ("bear_ema_drop_pct", "peak_dd_pct") and val is None):
+            canonical.pop(key)
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()[:12]
 
 
 def _basis(cfg: dict[str, Any]) -> str:
@@ -199,11 +249,14 @@ class PaperArena:
         self.presets: dict[str, dict[str, Any]] = {}
         self.cycles: list[PaperCycle] = []
         self.last_closed: dict[str, float] = {}
+        self.last_outcome: dict[str, float] = {}
+        self.last_reason: dict[str, str] = {}
         self.pools: dict[str, dict[str, Any]] = {}
         self.usage: dict[str, Any] = {}
         self.error: str | None = None
         self.note = ""
         self._latest: dict[str, Observation] = {}
+        self._trend_ema: dict[tuple[str, float], tuple[float, float]] = {}
         self._scanned: dict[str, int] = {}
         self._load()
         self.feed = feed or LiveFeed(self.usage)
@@ -217,11 +270,13 @@ class PaperArena:
             self.presets = data["presets"]
             self.cycles = [PaperCycle.from_dict(c) for c in data["cycles"]]
             self.last_closed, self.pools, self.usage = data["last_closed"], data["pools"], data["usage"]
+            self.last_outcome = dict(data.get("last_outcome") or {})
+            self.last_reason = dict(data.get("last_reason") or {})
         except FileNotFoundError:
             return
         except (OSError, ValueError, KeyError, TypeError):
             # Paper state must not stop live stop-loss polling. Keep the file and refuse to run.
-            self.presets, self.cycles, self.last_closed, self.pools, self.usage = {}, [], {}, {}, {}
+            self.presets, self.cycles, self.last_closed, self.last_outcome, self.last_reason, self.pools, self.usage = {}, [], {}, {}, {}, {}, {}
             self.error = "paper_arena.json is unreadable. Move it away to restart the arena."
             return
         # A crash between the journal write and this file must not record a cycle twice.
@@ -231,7 +286,8 @@ class PaperArena:
     def _save(self) -> None:
         atomic_write_text(self.path, json.dumps({
             "schema": 1, "presets": self.presets, "cycles": [c.to_dict() for c in self.cycles],
-            "last_closed": self.last_closed, "pools": self.pools, "usage": self.usage}, allow_nan=False))
+            "last_closed": self.last_closed, "last_outcome": self.last_outcome, "last_reason": self.last_reason,
+            "pools": self.pools, "usage": self.usage}, allow_nan=False))
 
     # ---- presets -------------------------------------------------------
     def sync_presets(self, cfg: dict[str, Any]) -> None:
@@ -244,6 +300,9 @@ class PaperArena:
                 name, params = (saved["name"], saved["params"]) if custom else (spec["name"], spec["params"])
                 if not saved or saved["basis"] != basis or _digest(saved["params"]) != _digest(params):
                     self._set_preset(pid, name, params, custom, basis)
+                else:
+                    for key, default in PAPER_STRATEGY_DEFAULTS.items():
+                        saved["params"].setdefault(key, default)
 
     def _set_preset(self, pid: str, name: str, params: dict[str, Any], custom: bool, basis: str) -> None:
         version = (self.presets.get(pid) or {}).get("version", 0) + 1
@@ -258,8 +317,9 @@ class PaperArena:
             if patch is None:
                 self._set_preset("D", "Control", control_params(cfg), False, _basis(cfg))
             else:
-                params = clean_params(patch, self.presets["D"]["params"])
-                if _digest(params) == _digest(self.presets["D"]["params"]):
+                base = {**PAPER_STRATEGY_DEFAULTS, **self.presets["D"]["params"]}
+                params = clean_params(patch, base)
+                if _digest(params) == _digest(base):
                     raise ValueError("No change: the preset keeps its version and history")
                 self._set_preset("D", (name.strip() or "Custom")[:40], params, True, _basis(cfg))
             self._save()
@@ -293,7 +353,9 @@ class PaperArena:
         sid = preset["strategy_id"]
         if any(c.strategy_id == sid and c.ledger == ledger and c.token_mint == row["token_mint"] for c in self.cycles):
             return False
-        if now - self.last_closed.get(f"{sid}:{ledger}:{row['token_mint']}", 0) < cooldown:
+        key = f"{sid}:{ledger}:{row['token_mint']}"
+        need = reentry_cooldown_sec(preset["params"], cooldown, self.last_outcome.get(key), self.last_reason.get(key))
+        if now - self.last_closed.get(key, 0) < need:
             return False
         return not entry_blocks(preset["params"], row)
 
@@ -324,6 +386,7 @@ class PaperArena:
             with self._lock:
                 for pool, obs in observed.items():
                     self._latest[pool] = obs
+                    self._update_trend(obs)
                     self._advance(obs)
                     row = by_pool.get(pool)
                     if enabled and row and obs.verified and eligible(row):
@@ -363,9 +426,25 @@ class PaperArena:
             if cycle.status not in OPEN_STATES:
                 self.cycles.remove(cycle)
 
+    def _update_trend(self, obs: Observation) -> None:
+        if obs.price <= 0:
+            return
+        windows = {float(p["params"].get("ema_window_min") or 0.0) for p in self.presets.values()}
+        for win in windows:
+            if win <= 0:
+                continue
+            prev_ema, prev_ts = self._trend_ema.get((obs.pool, win), (None, 0.0))
+            if prev_ema is not None and obs.ts <= prev_ts:
+                continue
+            self._trend_ema[(obs.pool, win)] = (update_trend_ema(prev_ema, prev_ts, obs.price, obs.ts, win), obs.ts)
+
     def _enter(self, obs: Observation, row: dict[str, Any], arena: dict[str, Any], cfg: dict[str, Any]) -> None:
         cooldown = float(arena.get("reentry_cooldown_min", 60)) * 60
         for preset in self.presets.values():
+            win = float(preset["params"].get("ema_window_min") or 0.0)
+            ema_val, ema_ts = self._trend_ema.get((obs.pool, win), (None, 0.0)) if win > 0 else (None, 0.0)
+            if is_bear_trend(obs.price, ema_val, preset["params"].get("bear_ema_drop_pct")):
+                continue
             cycle_id = uuid.uuid4().hex[:12]  # Shared by both ledgers when they enter together.
             for ledger in LEDGERS:
                 if not self._can_enter(preset, ledger, row, obs.ts, cooldown):
@@ -375,6 +454,7 @@ class PaperArena:
                     cycle_id=cycle_id, strategy_id=preset["strategy_id"], ledger=ledger, pool=obs.pool,
                     symbol=row["symbol"], token_mint=obs.token_mint, size_sol=float(arena.get("start_sol", 0.5)),
                     params=dict(preset["params"]), opened_at=obs.ts, costs=asdict(costs),
+                    trend_ema=ema_val, trend_ts=ema_ts,
                     entry={"decided_at": obs.ts, "effective_fee_pct": obs.effective_fee_pct,
                            "effective_ratio": row.get("effective_ratio"), "onchain_verified": obs.verified,
                            **wall_metrics(obs)})
@@ -385,7 +465,10 @@ class PaperArena:
         row = closed_row(cycle, "arena")
         self._write_fills(cycle)
         self.journal.record(row)
-        self.last_closed[f"{cycle.strategy_id}:{cycle.ledger}:{cycle.token_mint}"] = cycle.closed_at
+        key = f"{cycle.strategy_id}:{cycle.ledger}:{cycle.token_mint}"
+        self.last_closed[key] = cycle.closed_at
+        self.last_outcome[key] = float(cycle.net_sol or 0.0)
+        self.last_reason[key] = str(cycle.close_reason or "")
 
     def _write_fills(self, cycle: PaperCycle) -> None:
         """Audit trail that `python3 -m farmer.core.backtester <file>` can replay."""
@@ -446,6 +529,12 @@ class PaperArena:
             preset = next((p for p in self._snapshot["presets"] if p["strategy_id"] == strategy_id), None)
             if not preset:
                 raise ValueError("That preset version is no longer current. Reload and review it again.")
+            unsupported = paper_only_rules(preset["params"])
+            if unsupported:
+                raise ValueError(
+                    f"Cannot lock {strategy_id}: paper-only rules ({', '.join(unsupported)}) "
+                    "are not supported by FarmerEngine yet."
+                )
             proof = {"verdict": preset["verdict"],
                      "ledgers": {k: {f: v for f, v in m.items() if f != "curve"} for k, m in preset["ledgers"].items()}}
             self._save()  # A restart must not hand this version number to different params.

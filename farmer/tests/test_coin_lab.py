@@ -116,6 +116,19 @@ class TestLab(LabCase):
         self.assertEqual(set(placed), set(VARIANTS))  # AUTO waits for evidence.
         self.assertEqual((placed["flip-1"], placed["swap-3"], placed["flip-wide"]), ([-1], [-3], [-3, -2, -1]))
 
+    def test_lab_isolates_variants_and_holds_from_arena_strategy_overrides(self):
+        self.cfg["farmer"].update(
+            oor_policy="asym_b1_a3", bear_ema_drop_pct=18.0, peak_dd_pct=5.0, profit_exit_mode="sol_tp_adapt120",
+        )
+        coin = self.start()
+        self.tick()
+        for key, expected in (("oor_policy", None), ("bear_ema_drop_pct", 100.0),
+                              ("peak_dd_pct", 100.0), ("profit_exit_mode", "mtm_tsl5")):
+            self.assertEqual(coin["limits"][key], expected)
+            for lane_name, lane in (*coin["lanes"].items(), *coin["holds"].items()):
+                if lane["cycle"]:
+                    self.assertEqual(lane["cycle"].params[key], expected, (lane_name, key))
+
     def test_a_bid_waits_until_price_has_left_its_bin(self):
         coin = self.start()
         for active in (0, 0, -1, -1, -1):
