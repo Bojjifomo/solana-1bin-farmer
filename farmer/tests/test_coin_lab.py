@@ -249,9 +249,9 @@ class TestLab(LabCase):
         self.assertEqual(len(coin["warnings"]), 2)
         with self.assertRaises(ValueError):
             self.lab.start(row(), 0.5, self.cfg, RUG)
-        for i in range(2):
+        for i in range(coin_lab.MAX_COINS - 1):
             self.lab.start(row(f"P{i}", f"M{i}"), 0.5, self.cfg, RUG)
-        with self.assertRaisesRegex(ValueError, "3 coins"):
+        with self.assertRaisesRegex(ValueError, f"{coin_lab.MAX_COINS} coins"):
             self.lab.start(row("P9", "M9"), 0.5, self.cfg, RUG)
 
     def test_corrupt_state_and_offline_do_nothing(self):

@@ -269,6 +269,7 @@ def evaluate(results: list[dict[str, Any]]) -> dict[str, Any]:
 
 class ModelStudy(CoinLab):
     FILE = "model_study.json"
+    CHART = False              # Seven lanes on ten coins day and night would bloat the state file.
     MAX_COINS = 10             # One batched read covers them all, so more coins cost no extra calls.
 
     def __init__(self, *args: Any, candles: Callable[..., list] | None = None,
@@ -457,6 +458,11 @@ class ModelStudy(CoinLab):
     def _counted(self) -> list[dict[str, Any]]:
         """Finished coins, and running ones from their 4-hour mark on."""
         return [*self.results, *(self._result(c) for c in self.coins if str(JUDGE_H) in c.get("marks", {}))]
+
+    def coin_rows(self) -> list[dict[str, Any]]:
+        """Every judged coin with all its methods, newest first."""
+        with self._lock:
+            return sorted(self._counted(), key=lambda r: r["started_at"], reverse=True)[:500]
 
     def view(self, now: float | None = None) -> dict[str, Any]:
         with self._lock:

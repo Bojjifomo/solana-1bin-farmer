@@ -1,7 +1,7 @@
 // Beranda: what is happening now, the one next step, and the shortest way to act on it.
 import { esc } from "./depth.js?v=3";
-import { say } from "./words.js?v=1";
-import { pct, studyBoard, studyHeadline } from "./study.js?v=3";
+import { say } from "./words.js?v=2";
+import { pct, studyBoard, studyHeadline } from "./study.js?v=4";
 
 const $ = sel => document.querySelector(sel);
 const sol = v => `${v >= 0 ? "+" : ""}${v.toFixed(3)}`;

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
-from ..core import api, node_bridge, notify
+from ..core import api, lab_history, node_bridge, notify
 from ..core.backlog import Backlog, CodeWatch, disk_commit
 from ..core.backtester import run_strategy_matrix, stress_tape, validate_tape
 from ..core.engine import FarmerEngine
@@ -169,12 +169,10 @@ class AppRuntime:
         self.arena = PaperArena(self.data_dir, self.journal, LiveFeed(
             inspect=watch("chain.read", lambda pool: node_bridge.inspect_active_bin(pool, radius=5)),
             get_pool=watch("meteora.pool", api.get_pool)))
-        self.lab = CoinLab(self.data_dir, self.journal, self.arena.feed,  # Shares the RPC budget.
-                           swap_cost=watch("jupiter.quote", router_swap_cost))
-        self.study = ModelStudy(self.data_dir, self.journal, ChainFeed(  # One batched read, same daily RPC budget.
-                                    self.arena.usage, get_pool=watch("meteora.pool", api.get_pool),
-                                    accounts=watch("study.read", rpc_accounts)),
-                                swap_cost=watch("jupiter.quote", router_swap_cost))
+        chain = lambda: ChainFeed(self.arena.usage, get_pool=watch("meteora.pool", api.get_pool),  # Shares the RPC budget.
+                                  accounts=watch("study.read", rpc_accounts))
+        self.lab = CoinLab(self.data_dir, self.journal, chain(), swap_cost=watch("jupiter.quote", router_swap_cost))
+        self.study = ModelStudy(self.data_dir, self.journal, chain(), swap_cost=watch("jupiter.quote", router_swap_cost))
         self._watch_path = self.data_dir / "watchlist.json"
         self.watchlist: set[str] = self._load_watchlist()
         self.feed: list[dict[str, Any]] = []
@@ -550,6 +548,10 @@ class AppRuntime:
         self.push_feed("LAB", f"Testing {row['symbol']} on paper at {size_sol} SOL")
         return coin
 
+    def lab_view(self) -> dict[str, Any]:
+        view = self.lab.view()
+        return {**view, "history": lab_history.compile_runs(self.journal.lab_cycles(), view["coins"])}
+
     def set_study(self, enabled: bool) -> dict[str, Any]:
         if enabled and os.environ.get("FARMER_OFFLINE") == "1":
             raise ValueError("The Model Study needs live market data and is unavailable offline")
@@ -763,13 +765,24 @@ def make_handler(runtime: AppRuntime):
                 return
 
             if path == "/api/lab":
-                self._send_json({"ok": True, **runtime.lab.view()})
+                self._send_json({"ok": True, **runtime.lab_view()})
                 return
 
             if path == "/api/study":
                 self._send_json({"ok": True, **runtime.study.view()})
                 return
 
+            if path == "/api/lab/report":
+                self._send_json({"ok": True, "report": lab_history.report(runtime.lab_view())})
+                return
+            if path == "/api/lab/coin":
+                coin_id = (qs.get("id") or [""])[0]
+                self._send_json({"ok": True, "id": coin_id, **runtime.lab.chart(coin_id),
+                                 "cycles": lab_history.cycles(runtime.journal.lab_cycles(), coin_id)})
+                return
+            if path == "/api/study/coins":
+                self._send_json({"ok": True, "coins": runtime.study.coin_rows()})
+                return
             if path == "/api/study/report":
                 self._send_json({"ok": True, "report": runtime.study.report()})
                 return
@@ -872,7 +885,7 @@ def make_handler(runtime: AppRuntime):
                 if path in ("/api/lab/stop", "/api/lab/remove"):
                     action = runtime.lab.stop if path.endswith("stop") else runtime.lab.remove
                     action(str(body.get("id") or ""))
-                    self._send_json({"ok": True, **runtime.lab.view()})
+                    self._send_json({"ok": True, **runtime.lab_view()})
                     return
 
                 if path == "/api/study":

@@ -9,12 +9,16 @@ The hold test runs one placement three times with a different max hold. Its lane
 and have no take profit or trailing stop, so any difference between them comes from the hold time alone.
 AUTO never follows them, because one hour of history cannot judge a hold of days.
 
+Every closed cycle goes to the paper journal, which `lab_history` compiles across coins. The price path and the
+ranges of a removed coin are kept in `lab_runs/`, so its chart can still be opened.
+
 Lab cycles are research. They never count toward graduation and never touch FarmerEngine tasks.
 """
 from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import uuid
@@ -29,7 +33,7 @@ from .paper_sim import CostModel, Observation, PaperCycle, finite
 from .settings import atomic_write_text
 
 SOL_MINT = "So11111111111111111111111111111111111111112"
-MAX_COINS = 3
+MAX_COINS = 6                # One batched read covers them all.
 SAMPLE_SEC = 60
 MAX_SAMPLES = 1440           # 24 hours
 WARMUP_SEC = 30 * 60
@@ -49,12 +53,15 @@ HOLDS: dict[str, dict[str, Any]] = {
           "trailing_stop_trigger_pct": None, "trailing_stop_drop_pct": None}
     for key, hours in (("hold-4", 4.0), ("hold-24", 24.0), ("hold-none", None))
 }
+MAX_RANGES = 300             # Per lane, for the chart only.
+MAX_RUNS = 100               # Charts kept of removed coins.
 COMPACT_AT = 400             # Fills kept per open position before the tape is folded.
 
 
 def new_lane() -> dict[str, Any]:
     return {"cycle": None, "closed_net": 0.0, "cycles": 0, "wins": 0, "rebalances": 0, "swaps": 0, "fees": 0.0,
-            "costs": 0.0, "excluded": 0, "wait_until": 0.0, "curve": [], "last_exit": "", "longest_h": 0.0}
+            "costs": 0.0, "excluded": 0, "wait_until": 0.0, "curve": [], "last_exit": "", "longest_h": 0.0,
+            "ranges": []}
 
 
 def all_lanes(coin: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
@@ -77,6 +84,7 @@ def router_swap_cost(mint: str, tokens: float, decimals: int, price: float) -> f
 class CoinLab:
     FILE = "coin_lab.json"
     MAX_COINS = MAX_COINS
+    CHART = True               # Keep the price path and every range a lane held.
 
     def __init__(self, data_dir: Path, journal: JournalStore, feed: LiveFeed,
                  swap_cost: Callable[..., float | None] = router_swap_cost):
@@ -143,7 +151,9 @@ class CoinLab:
                 "info": {**{k: row[k] for k in ("pool", "symbol", "token_mint", "bin_step_bps", "sol_is_x")},
                          "tax_pct": rug.get("tax_pct") if rug.get("verified") else None},
                 "limits": limits, "costs": asdict(CostModel.from_config(cfg)), "warnings": warnings,
-                "leader": None, "switches": 0, "sampled_at": 0.0,
+                "leader": None, "switches": 0, "sampled_at": 0.0, "prices": [],
+                # Fees read from the chain. Without it, trades between two reads are missing.
+                "measured": hasattr(self.feed, "refresh"),
                 **self._new_lanes(), "hold_since": time.time(),
             }
             self.coins.append(coin)
@@ -175,8 +185,39 @@ class CoinLab:
             coin = self._coin(coin_id)
             if coin["running"]:
                 raise ValueError("Stop this coin before removing it")
+            self._keep_chart(coin)
             self.coins.remove(coin)
             self._save()
+
+    def _keep_chart(self, coin: dict[str, Any]) -> None:
+        folder = self.path.parent / "lab_runs"
+        folder.mkdir(exist_ok=True)
+        atomic_write_text(folder / f"{coin['id']}.json", json.dumps(self._chart(coin), allow_nan=False))
+        for old in sorted(folder.glob("*.json"), key=lambda f: f.stat().st_mtime)[:-MAX_RUNS]:
+            old.unlink()
+
+    @staticmethod
+    def _chart(coin: dict[str, Any]) -> dict[str, Any]:
+        def thin(points: list) -> list:
+            step = max(1, len(points) // 400)
+            return [*points[:-1][::step], *points[-1:]]
+
+        return {"prices": thin(coin.get("prices", [])),
+                "lanes": {k: {"curve": thin(x["curve"]), "ranges": x.get("ranges", [])} for k, x in all_lanes(coin)}}
+
+    def chart(self, coin_id: str) -> dict[str, Any]:
+        """Price path, equity and ranges of one coin, running or removed."""
+        with self._lock:
+            coin = next((c for c in self.coins if c["id"] == coin_id), None)
+            if coin:
+                return self._chart(coin)
+        empty = {"prices": [], "lanes": {}}
+        if not re.fullmatch(r"[0-9a-f]{8}", coin_id):
+            return empty
+        try:
+            return json.loads((self.path.parent / "lab_runs" / f"{coin_id}.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return empty
 
     # ---- loop ----------------------------------------------------------
     def tick(self, cfg: dict[str, Any], now: float | None = None) -> None:
@@ -186,6 +227,8 @@ class CoinLab:
         cap = int((cfg.get("arena") or {}).get("daily_rpc_call_cap", 50_000))
         with self._lock:
             coins = [c for c in self.coins if c["running"] or any(x["cycle"] for _, x in all_lanes(c))]
+        if coins and hasattr(self.feed, "refresh"):
+            self.feed.refresh([c["info"] for c in coins], now=base, cap=cap)
         for coin in coins:
             at = base + time.monotonic() - started
             with self._lock:
@@ -201,6 +244,8 @@ class CoinLab:
                     self._latest[coin["id"]] = obs
                     self._step(coin, obs)
                 self._expire(coin, at)
+        if coins:
+            with self._lock:
                 self._save()
 
     def _quote(self, coin: dict[str, Any], obs: Observation, landing: bool) -> float | None:
@@ -237,10 +282,30 @@ class CoinLab:
                     costs=coin["costs"], lag_seed=f"{coin['id']}:hold:{lane['cycles']}" if key in HOLDS else "")
                 cycle.schedule("OPEN", obs.ts, costs)
                 lane["cycle"] = cycle
+            if self.CHART:
+                self._track(lane, obs)
         if obs.ts - coin["sampled_at"] >= SAMPLE_SEC:
             coin["sampled_at"] = obs.ts
+            coin["prices"] = [*coin.get("prices", []), [round(obs.ts), obs.price]][-MAX_SAMPLES:]
             for _, lane in all_lanes(coin):
                 lane["curve"] = [*lane["curve"], [round(obs.ts), round(self._equity(coin, lane), 6)]][-MAX_SAMPLES:]
+
+    @staticmethod
+    def _track(lane: dict[str, Any], obs: Observation) -> None:
+        """Remember where the lane's liquidity stood: [from, to, low, high, side]. `to` is None while it stands."""
+        cycle, ranges, now = lane["cycle"], lane.setdefault("ranges", []), round(obs.ts)
+        held = None
+        if cycle and cycle.status == "OPEN" and cycle.bins:
+            prices, half = [b["price"] for b in cycle.bins], (1 + obs.bin_step_bps / 10_000) ** 0.5
+            held = [min(prices) / half, max(prices) * half, "bid" if cycle.side == "BID_SOL" else "ask"]
+        last = ranges[-1] if ranges and ranges[-1][1] is None else None
+        if last and last[2:] == held:
+            return
+        if last:
+            last[1] = now
+        if held:
+            ranges.append([now, None, *held])
+            del ranges[:-MAX_RANGES]
 
     def _after_step(self, coin: dict[str, Any], key: str, lane: dict[str, Any]) -> None:
         cycle = lane["cycle"]
@@ -252,7 +317,8 @@ class CoinLab:
         if cycle.status != "CLOSED":
             return
         row = closed_row(cycle, "lab")
-        self.journal.record({**row, "lab_id": coin["id"], "variant": key, "params": cycle.params})
+        self.journal.record({**row, "lab_id": coin["id"], "variant": key, "params": cycle.params,
+                             "measured": bool(coin.get("measured"))})
         flow = cycle.waterfall()
         lane["closed_net"] += cycle.net_sol
         lane["cycles"] += 1
@@ -342,6 +408,7 @@ class CoinLab:
                 coins.append({
                     "id": coin["id"], "symbol": coin["info"]["symbol"], "pool": coin["info"]["pool"],
                     "size_sol": coin["size_sol"], "running": coin["running"], "started_at": coin["started_at"],
+                    "token_mint": coin["info"]["token_mint"], "measured": bool(coin.get("measured")),
                     "warnings": coin["warnings"], "leader": coin["leader"], "switches": coin["switches"],
                     "warmup_left_sec": max(0, round(coin["started_at"] + WARMUP_SEC - now)),
                     "observed_at": obs.ts if obs else None, "bin_step_pct": coin["info"]["bin_step_bps"] / 100,

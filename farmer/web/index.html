@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#080b10" />
   <title>1-Bin Farmer</title>
   <link rel="stylesheet" href="/tokens.css?v=5" />
-  <link rel="stylesheet" href="/style.css?v=14" />
+  <link rel="stylesheet" href="/style.css?v=15" />
 </head>
 <body>
   <header class="top">
@@ -134,10 +134,8 @@
           <button type="button" class="btn" id="studyCopy">Copy laporan</button>
           <button type="button" class="btn btn-primary" id="studyToggle">Mulai studi</button>
         </div>
-        <div class="page">
-          <textarea class="input backlog-text" id="studyReport" rows="6" readonly hidden aria-label="Laporan studi"></textarea>
-          <div id="studyRoot"></div>
-        </div>
+        <textarea class="input backlog-text report-text" id="studyReport" rows="6" readonly hidden aria-label="Laporan studi"></textarea>
+        <div id="studyRoot"></div>
       </section>
 
       <!-- COIN LAB -->
@@ -150,6 +148,7 @@
           <label class="check-lbl">SOL <input class="input lab-size" id="labSize" type="number" step="any" min="0.01" max="100" value="0.5" required /></label>
           <button type="submit" class="btn btn-primary">Tes koin ini</button>
         </form>
+        <textarea class="input backlog-text report-text" id="labReport" rows="6" readonly hidden aria-label="Laporan Coin Lab"></textarea>
         <div id="labRoot"></div>
       </section>
 
@@ -246,7 +245,7 @@
     </div>
 
     <!-- RIGHT DETAIL & 1-CLICK LAUNCH DRAWER (LP-Terminal style, 440px) -->
-    <aside class="right" id="detailPane" aria-label="Detail koin">
+    <aside class="right" id="detailPane" aria-label="Detail" tabindex="0">
     </aside>
   </main>
 
@@ -328,6 +327,6 @@
   </dialog>
 
   <div class="toast hidden" id="toast" role="status" aria-live="polite"></div>
-  <script type="module" src="/app.js?v=15"></script>
+  <script type="module" src="/app.js?v=16"></script>
 </body>
 </html>

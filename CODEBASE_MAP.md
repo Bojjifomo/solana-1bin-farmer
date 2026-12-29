@@ -25,8 +25,9 @@ Node executor (read-only inspect) -> core/node_bridge.py ----^              |
 | `backlog.py` | Today-only log of actions, errors, timings and notes. Redaction and the pasteable report |
 | `rehearsal.py` | Live open path with `--dry-run`: checks, unsigned simulation, exit quote |
 | `model_study.py` | Seven methods on self-picked coins around the clock, traits at entry, and one rule that later coins must confirm |
-| `chain_feed.py` | Batched read-only DLMM reader for the study: one RPC call for all coins, with measured bin fees |
-| `coin_lab.py` | One user-picked coin, eight placements plus the walk-forward AUTO variant and the paired max-hold test, Jupiter read-only quotes |
+| `chain_feed.py` | Batched read-only DLMM reader for the study and the Coin Lab: one RPC call for all coins, with measured bin fees |
+| `lab_history.py` | Compiles all Coin Lab runs, live and journaled, into coin and method comparisons and the report |
+| `coin_lab.py` | Up to six user-picked coins, eight placements plus the walk-forward AUTO variant and the paired max-hold test, Jupiter read-only quotes |
 | `strategy_lock.py` | `graduate()` verdict from journal rows, bootstrap, `StrategyLock` file, `entry_blocks()` |
 | `screener.py`, `math1bin.py`, `ta.py` | Asymmetrical filter, fail-closed bans and tax checks, sizing math |
 | `backtester.py` | Synthetic lab and `replay_tape`, the independent accounting check |
@@ -46,8 +47,9 @@ Node executor (read-only inspect) -> core/node_bridge.py ----^              |
 | `words.js` | Turns scanner and engine codes into plain Indonesian. Unknown text passes through |
 | `vendor/` | TradingView lightweight-charts 4.2.3 (Apache-2.0), served locally |
 | `backlog.js` | Notes, errors, timings, report copy, rehearsal form, browser error capture |
-| `study.js` | Model Study controls, pattern table, suited and unsuited coins |
-| `lab.js` | Coin Lab picker, variant table, swap economics line |
+| `split.js` | Shared list-and-detail parts: sortable headers, figure strips, bars, SVG line charts, detail pane |
+| `study.js` | Model Study controls, method, coin and trait lists with their details |
+| `lab.js` | Coin Lab picker, coin and method comparison, coin detail with price and bin chart |
 | `depth.js` | Per-bin histogram and shared `esc()` |
 | `tokens.css`, `style.css` | Obsidian Pro tokens and components |
 
@@ -69,7 +71,7 @@ Views sit in four menu groups (`GROUPS` in `app.js`). `table.stack` turns rows i
 
 ## Runtime files (`data/`, never committed)
 
-`farmer_tasks.json`, `intents/`, `journal.jsonl`, `paper_journal.jsonl`, `paper_arena.json`, `coin_lab.json`, `model_study.json`, `backlog.json`, `paper_fills/`,
+`farmer_tasks.json`, `intents/`, `journal.jsonl`, `paper_journal.jsonl`, `paper_arena.json`, `coin_lab.json`, `lab_runs/`, `model_study.json`, `backlog.json`, `paper_fills/`,
 `locked_strategy.json`, `settings.json`, `watchlist.json`, `tape/`
 
 ## Conventions that are easy to break

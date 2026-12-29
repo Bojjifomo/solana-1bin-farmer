@@ -80,6 +80,16 @@ def run_lab(runtime):
             lab.feed.active[rows[0]["pool"]] = active
             lab.tick(runtime.settings.load(), now=now)
     lab.feed = feed
+    lab.coins[0]["measured"] = True  # The fake feed has no counters, but the page must show a normal run.
+    for i in range(14):
+        for k, key in enumerate(("flip-1", "flip-2", "flip-3", "flip-wide", "swap-1", "swap-2", "swap-3", "swap-wide", "auto")):
+            for part in range(3):
+                start = time.time() - 86400 * (i + 1) + part * 5400
+                pnl = 0.5 * rng.gauss(1.5 - k * 0.6, 2) / 100
+                runtime.journal.record({
+                    "kind": "lab", "dry_run": True, "lab_id": f"{i:08x}", "variant": key, "symbol": f"OLD{i}", "pool": f"OLDPOOL{i}",
+                    "token_mint": f"OLDMINT{i}", "initial_sol": 0.5, "pnl_sol": pnl, "gross_fee_sol": abs(pnl) + 0.002, "opened_at": start,
+                    "closed_at": start + 5000, "close_reason": "Max hold reached (4.0h)", "rebalance_count": 7, "measured": i != 13})
 
 
 def seed_study(runtime):
@@ -143,7 +153,7 @@ def check(browser, base, runtime, width, height, output):
         assert not issues, (name, issues[:8])
         assert not errors, (name, errors)
         if output:
-            page.screenshot(path=output / f"arena-{name}-{width}.png", full_page=width < 640 or name in ("scorecard", "stress", "lab", "backlog", "home", "study"))
+            page.screenshot(path=output / f"arena-{name}-{width}.png", full_page=width < 640 or name in ("scorecard", "stress", "backlog", "home"))
 
     def open_coin():
         go(page, "radar")
@@ -238,34 +248,100 @@ def check(browser, base, runtime, width, height, output):
 
     go(page, "lab")
     page.wait_for_selector("#labRoot table")
+    phone = width < 1081
+
+    def pick(root, row):
+        """Open one row. On a phone the detail is its own screen."""
+        page.locator(f"{root} tr[data-id] .pool-select", has_text=row).first.click()
+        page.wait_for_selector("#detailPane .pane-body:visible")
+        return page.inner_text("#detailPane")
+
+    def back():
+        if phone:
+            page.click("#detailPane [data-back]")
+            page.wait_for_selector("#detailPane", state="hidden")
+
     text = page.inner_text("#labRoot")
-    assert page.locator("#labRoot tbody tr").count() == 12
-    for expected in ("AUTO lagi ngikut", "Swap balik kena 1.40%", "Pajak token belum pasti", "dipilih belakangan",
-                     "Tes lama hold", "Maks 4 jam", "Maks 24 jam", "Tanpa batas"):
+    assert page.locator("#labRoot tbody tr").count() == 15
+    for expected in ("Koin dibandingkan", "Cara tetap terbaik", "1 tes lama nggak ikut", "dipilih belakangan"):
         assert expected in text, (expected, text)
     audit("lab")
+    pane = pick("#labRoot", page.locator("#labRoot tbody tr .pool-select").first.inner_text())
+    page.wait_for_selector("#labPrice polyline")
+    pane = page.inner_text("#detailPane")
+    for expected in ("AUTO lagi ngikut", "Swap balik kena 1.40%", "Pajak token belum pasti", "Tes lama hold", "Hold maks 4 jam", "Hold tanpa batas"):
+        assert expected in pane, (expected, pane)
+    assert page.locator("#labPrice rect.pl-bid").count() and page.locator("#labPrice rect.pl-ask").count()
+    audit("lab-coin")
+    page.click('#detailPane [data-lane="swap-2"]')
+    assert page.inner_text("#detailPane .pane-sec h3 >> nth=0") == "Swap ke SOL · bin −2"
+    page.locator("#labPrice svg").hover(position={"x": 60, "y": 40})
+    assert "di 0" in page.inner_text("#labPrice .ac-read") or "SOL" in page.inner_text("#labPrice .ac-read")
+    back()
+    assert "Harga koin ini belum direkam" in (pick("#labRoot", "OLD3"), page.wait_for_selector("#labEquity polyline"), page.inner_text("#detailPane"))[2]
+    back()
+    page.click('#labRoot [data-v="methods"]')
+    assert page.locator("#labRoot tbody tr").count() == 9
+    if not phone:
+        page.click('#labRoot [data-sort="win_pct"]')
+        assert page.locator('#labRoot th[aria-sort="descending"]').inner_text().startswith("Koin untung")
+        assert page.evaluate("document.activeElement.dataset.sort") == "win_pct"
+    audit("lab-methods")
+    assert "Hasil per koin" in pick("#labRoot", "Balik jual · bin −1")
+    audit("lab-method")
+    page.reload()  # The address keeps the item open.
+    page.wait_for_selector("#detailPane .bars")
+    back()
+    page.click("#labRoot [data-copy]")
+    page.wait_for_selector("#labReport:visible")
+    assert "Coin Lab report" in page.input_value("#labReport")
+
     go(page, "study")
+    page.wait_for_selector("#studyRoot table")
     study = page.inner_text("#studyRoot")
-    assert page.locator("#studyRoot .tile.won, #studyRoot .tile.lost").count() == 70
-    for expected in ("Calon pola", "Cara mana yang paling bagus", "Sekali jalan", "Kenapa untung atau rugi", "Ciri koin yang ngaruh",
-                     "Lagi dites", "Koin yang cocok", "Koin yang nggak cocok", "Jelas", "11 hasil lama", "1.5 SOL, 1 bin di bawah harga"):
+    for expected in ("Koin dinilai", "Cara terbaik sejauh ini", "Ada calon pola", "Sekali jalan", "Jelas", "11 hasil lama", "1.5 SOL per cara"):
         assert expected in study, (expected, study)
+    audit("study")
+    assert "Dibanding model wallet" in pick("#studyRoot", "Sekali jalan")
+    page.wait_for_selector("#detailPane .bars >> nth=1")
+    audit("study-method")
+    back()
+    page.click('#studyRoot [data-v="coins"]')
+    page.locator("#studyRoot tbody tr >> nth=70").wait_for()
+    audit("study-coins")
+    assert "Kondisi waktu masuk" in pick("#studyRoot", "T30")
+    if not phone:  # A long list may scroll, but the menu and the detail stay in view.
+        page.evaluate("scrollTo(0, 2000)")
+        assert page.evaluate("['header.top', '#detailPane'].every(s => { const r = document.querySelector(s).getBoundingClientRect(); return r.top >= 0 && r.top < 120; })")
+    audit("study-coin")
+    back()
+    page.click('#studyRoot [data-v="traits"]')
+    assert "pergerakan harga" in page.inner_text("#studyRoot")
+    audit("study-traits")
+    pick("#studyRoot", "Gerak rata-rata")
+    assert page.locator("#detailPane circle").count() == 70
+    audit("study-trait")
+    back()
     page.click("#studyToggle")  # Offline, so it must refuse and say why.
     page.locator("#toast", has_text="unavailable offline").wait_for()
     assert len(errors) == 1 and "400" in errors.pop(), errors  # The browser logs the refusal itself.
     page.click("#studyCopy")
     page.wait_for_selector("#studyReport:visible")
     assert "Model Study report" in page.input_value("#studyReport")
-    audit("study")
     go(page, "home")
     page.locator("#homeRoot", has_text="Model Study: ").wait_for()
     audit("home")
     go(page, "lab")
+    page.click('#labRoot [data-v="coins"]')
+    pick("#labRoot", page.locator("#labRoot tbody tr .pool-select").first.inner_text())
     page.click(".lab-stop")
     page.wait_for_selector(".lab-remove")
     page.click(".lab-remove")
-    page.wait_for_selector("#labRoot .state-box")
-    audit("lab-empty")
+    page.locator("#labNote", has_text="0 dari 6").wait_for(state="attached")
+    if phone and page.locator("#detailPane [data-back]").is_visible():
+        back()
+    assert page.locator("#labRoot tbody tr").count() == 15  # Removed from the lab, kept in the comparison.
+    audit("lab-removed")
     go(page, "arena")
 
     # Backlog: a note, the recorded refusal, a report the operator can copy, and no executor call.
