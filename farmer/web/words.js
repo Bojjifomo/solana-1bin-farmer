@@ -13,6 +13,8 @@ const WORDS = [
   [/^Variable fee unknown$/, "fee variabel belum kebaca"], [/^Base fee disagreement$/, "data fee beda-beda"], [/^Toxic flow proxy$/, "arus jual mencurigakan"], [/^Missing pool flow$/, "arus transaksi belum kebaca"],
   [/^Stale or missing timestamps$/, "datanya basi"], [/^Missing or divergent reference price$/, "harga acuan nggak cocok"], [/^Size uneconomic or cost inputs missing$/, "modal nggak nutup biaya"], [/^Fresh scan required$/, "perlu scan baru"], [/^Sample data$/, "ini koin contoh"],
   [/^Transfer tax is unverified and is not charged here\..*/, "Pajak token belum pasti dan nggak dihitung di sini. Cek tokennya sebelum live."],
+  [/^RATIO < 1.8x: .*?([\d.]+)x.*/, "Fee cuma $1× bin step, terlalu tipis."],
+  [/^TP hit \(([+-][\d.]+%).*/, "Take profit di $1"], [/^SL hit \(([+-][\d.]+%).*/, "Stop loss di $1"], [/^TSL hit \(peak ([+-][\d.]+%), now ([+-][\d.]+%).*/, "Trailing, turun dari $1 ke $2"],
   [/^Manual close$/, "Ditutup manual"], [/^Max hold reached \(([\d.]+)h.*/, "Batas waktu hold ($1 jam)"], [/^Lab stopped$/i, "Tes distop"],
 ];
 

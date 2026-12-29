@@ -1,11 +1,12 @@
 import { esc, renderDepth } from "./depth.js?v=3";
 import { initArena, renderArena } from "./arena.js?v=3";
-import { initLab, renderLab, startLab } from "./lab.js?v=3";
-import { copyStudy, initStudy, renderStudy, toggleStudy } from "./study.js?v=3";
+import { initLab, renderLab, startLab } from "./lab.js?v=4";
+import { copyStudy, initStudy, renderStudy, toggleStudy } from "./study.js?v=4";
 import { initBacklog, loadBacklog, renderBacklog, reportClient } from "./backlog.js?v=3";
-import { renderHome } from "./home.js?v=2";
-import { say } from "./words.js?v=1";
+import { renderHome } from "./home.js?v=3";
+import { say } from "./words.js?v=2";
 import { renderChart } from "./chart.js?v=1";
+import { heads, nextSort, sorted } from "./split.js?v=1";
 
 const state = {
   view: "home",
@@ -18,6 +19,7 @@ const state = {
   tasks: [],
   journal: null,
   settings: null,
+  sort: null,
   watchlist: new Set(),
   feed: [],
   backtest: null,
@@ -89,17 +91,19 @@ const GROUPS = {
   farmer: [["farmer", "Terbuka"], ["journal", "Riwayat"]],
   study: [["study", "Model Study"], ["lab", "Coin Lab"], ["arena", "Paper Arena"], ["backtest", "Backtest"]],
 };
+const SPLIT = ["radar", "lab", "study"];  // List on the left, detail on the right.
 const VIEWS = [...Object.values(GROUPS).flat().map(v => v[0]), "backlog"];
 
+/** `pool` is the open item: a pool address, or a coin or method in Riset. */
 function switchView(view, { pool = null, push = true } = {}) {
   const from = state.view;
   if (view !== from) state.previousView = from;
   state.view = view;
-  if (pool) state.selectedPool = pool;
-  document.body.classList.toggle("detail-open", view === "radar" && Boolean(pool));
+  if (pool && view === "radar") state.selectedPool = pool;
+  document.body.classList.toggle("detail-open", SPLIT.includes(view) && Boolean(pool));
   if (push) history.pushState(null, "", `#${view}${pool ? `/${pool}` : ""}`);
-  $("#detailPane").hidden = view !== "radar";
-  $(".workspace").classList.toggle("single", view !== "radar");
+  $("#detailPane").hidden = !SPLIT.includes(view);
+  $(".workspace").classList.toggle("single", !SPLIT.includes(view));
   if (view !== from) window.scrollTo(0, 0);
   const group = Object.keys(GROUPS).find(g => GROUPS[g].some(v => v[0] === view));
   for (const b of $$("[data-group]")) {
@@ -115,15 +119,15 @@ function switchView(view, { pool = null, push = true } = {}) {
   if (view === "radar") { renderRadar(); if (!state.loading) renderDetail(); }
   if (view === "backtest" && !state.backtest) runBacktest();
   if (view === "arena") renderArena();
-  if (view === "lab") renderLab();
-  if (view === "study") renderStudy();
+  if (view === "lab") renderLab(null, null, pool ?? undefined);
+  if (view === "study") renderStudy(null, pool ?? undefined);
   if (view === "backlog") renderBacklog();
 }
 
 /** The address bar keeps the view, so refresh and the phone's back gesture both work. */
 function route() {
   const [view, pool] = location.hash.slice(1).split("/");
-  switchView(VIEWS.includes(view) ? view : "home", { pool: view === "radar" ? pool : null, push: false });
+  switchView(VIEWS.includes(view) ? view : "home", { pool: SPLIT.includes(view) && pool ? decodeURIComponent(pool) : null, push: false });
 }
 
 function showHome() {
@@ -310,8 +314,10 @@ function renderRadar() {
     return;
   }
 
-  const rows = filteredPools();
   const w = state.win;
+  const measure = { symbol: r => r.symbol, ratio: r => Math.max(Number(r.fee_binstep_ratio || 0), Number(r.effective_ratio || 0)), breakeven: r => (r.il_breakeven_min > 0 ? r.il_breakeven_min : null),
+    volume: r => r[`vol_${w}_usd`], depth: r => r.near_bin3_tvl_usd ?? r.est_active_bin_tvl_usd };
+  const rows = state.sort ? sorted(filteredPools(), state.sort, (r, k) => measure[k](r)) : filteredPools();
   const ts = state.screener?.scanned_at ? new Date(state.screener.scanned_at * 1000).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }) : "--";
   const total = state.screener?.pools?.length || 0;
   $("#scanMeta").textContent = `${rows.length} dari ${total} koin, scan ${ts}`;
@@ -401,21 +407,20 @@ function renderRadar() {
     <div class="tablewrap"><table class="stack">
       <thead>
         <tr>
-          <th>Koin</th>
-          ${!state.microColumns ? `
-          <th>Cek masuk</th>
-          <th class="r">Fee ÷ bin<small>≥ 1,8× bagus</small></th>
-          <th class="r">Balik modal<small>fee nutup turun 1 bin</small></th>
-          <th class="r">Volume ${w}</th>
-          <th class="r">Likuiditas dekat<small>± 3 bin</small></th>
-          <th class="r">Paper</th>` :
-          microCols.map(([name, note]) => `<th class="r">${name}<small>${note}</small></th>`).join("")}
+          ${heads([["symbol", "Koin", "", ""], ...(state.microColumns ? microCols.map(([name, note]) => [null, name, note])
+            : [[null, "Cek masuk", "", ""], ["ratio", "Fee ÷ bin", "≥ 1,8× bagus"], ["breakeven", "Balik modal", "fee nutup turun 1 bin"], ["volume", `Volume ${w}`],
+              ["depth", "Likuiditas dekat", "± 3 bin"], [null, "Paper"]])], state.sort || [])}
         </tr>
       </thead>
       <tbody>${body}</tbody>
     </table></div>
     ${rows.length < total && state.mode !== "all" ? `<p class="hidden-note">${total - rows.length} koin lain disembunyikan filter. <button type="button" class="link" id="showAll">Lihat semua</button></p>` : ""}`;
   $("#showAll")?.addEventListener("click", () => setMode("all"));
+  for (const b of root.querySelectorAll("[data-sort]")) b.addEventListener("click", () => {
+    state.sort = nextSort(state.sort || [], b.dataset.sort);
+    renderRadar();
+    root.querySelector(`[data-sort="${b.dataset.sort}"]`).focus();
+  });
 
   for (const tr of root.querySelectorAll("tbody tr")) {
     tr.addEventListener("click", e => {
@@ -497,7 +502,9 @@ async function loadDepth(pool) {
 const activeLock = () => (state.useLock ? state.arena?.strategy?.current : null) || null;
 
 function renderDetail() {
+  if (state.view !== "radar") return;  // Riset uses the same pane.
   const pane = $("#detailPane");
+  delete pane.dataset.item;
   const visible = filteredPools();
   const allPools = state.screener?.pools || [];
   const poolObj = allPools.find(p => p.pool === state.selectedPool) || visible[0] || allPools[0];
@@ -1062,7 +1069,7 @@ document.addEventListener("click", e => {
 });
 // On a phone each row becomes a card, so every cell carries its column name.
 new MutationObserver(() => {
-  for (const td of $$("table.stack tbody td:not([data-label])")) td.dataset.label = td.closest("table").tHead.rows[0].cells[td.cellIndex]?.firstChild?.textContent.trim() || "";
+  for (const td of $$("table.stack tbody td:not([data-label])")) td.dataset.label = td.closest("table").tHead.rows[0].cells[td.cellIndex]?.dataset.name ?? td.closest("table").tHead.rows[0].cells[td.cellIndex]?.firstChild?.textContent.trim() ?? "";
 }).observe(document.body, { childList: true, subtree: true });
 for (const b of $$("#modeSeg button")) {
   b.addEventListener("click", () => setMode(b.dataset.m));
@@ -1156,13 +1163,15 @@ window.addEventListener("keydown", e => {
   if (group) switchView(group[0][0]);
   if (e.key === "Escape") {
     $("#actPanel").classList.add("hidden");
-    if (document.body.classList.contains("detail-open")) switchView("radar");
+    if (document.body.classList.contains("detail-open")) switchView(state.view);
   }
 });
 
 initArena({ api: apiJson, notify: toast, refresh: refreshAll });
-initStudy({ api: apiJson, notify: toast, refresh: refreshAll });
-initLab({ api: apiJson, notify: toast, refresh: refreshAll });
+const openItem = (view, item) => switchView(view, { pool: item });
+initStudy({ api: apiJson, notify: toast, refresh: refreshAll, open: openItem });
+initLab({ api: apiJson, notify: toast, refresh: refreshAll, open: openItem });
+$("#detailPane").addEventListener("click", e => { if (e.target.closest("[data-back]")) switchView(state.view); });
 initBacklog({ api: apiJson, notify: toast, refresh: refreshAll, currentView: () => state.view, previousView: () => state.previousView || "" });
 window.addEventListener("popstate", route);
 route();

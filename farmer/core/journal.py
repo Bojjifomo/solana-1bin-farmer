@@ -79,6 +79,10 @@ class JournalStore:
         """Arena cycles in the order they were closed."""
         return [r for r in self._read(self.paper_path) if r.get("kind") == "arena"]
 
+    def lab_cycles(self) -> list[dict[str, Any]]:
+        """Coin Lab cycles in the order they were closed. Model Study shares the kind but not the variants."""
+        return [r for r in self._read(self.paper_path) if r.get("kind") == "lab"]
+
     @staticmethod
     def _summarize(rows: list[dict[str, Any]]) -> dict[str, Any]:
         def total(key: str) -> float:

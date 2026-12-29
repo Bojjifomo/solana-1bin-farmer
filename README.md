@@ -93,11 +93,20 @@ Open **Riset > Model Study** and press **Mulai studi** once. It then runs day an
   kept apart and not mixed in.
 - Most new coins are Token-2022, whose transfer tax cannot be verified. They are tested and marked, but this bot
   refuses them live. Coins with a known transfer tax are skipped.
+- **Per cara**, **Per koin** and **Ciri koin** list methods, coins and entry traits. Click a row for its detail.
 - **Copy laporan** gives the full result to paste into the chat.
 
 ## Coin Lab
 
-Pick any coin from a live scan, set a size and start the test. Everything is on paper.
+Pick any coin from a live scan, set a size and start the test. Up to six coins run at once. Everything is on paper.
+
+- **Per koin** compares every coin tested so far with every placement. **Per cara** ranks the placements over all
+  those coins. Click a row for the price chart with the bins that were open, the result over time and closed positions.
+- Results stay in the comparison after a coin is removed. Each token counts once, with its longest run of at least
+  one hour. A verdict needs ten coins.
+- Fees are measured on chain, as in Model Study. Runs started before that was added are listed as **fee lama** and
+  are left out of the comparison, because their fees were too low. Test those coins again.
+- **Copy laporan** gives the compiled result to paste into the chat.
 
 - Eight placements run at once on the same data: 1, 2 or 3 bins below the active bin, or 3 bins wide,
   each with two answers to going out of range. **Balik jual** offers the token one bin up and pays no
@@ -114,7 +123,7 @@ Pick any coin from a live scan, set a size and start the test. Everything is on 
   24 hours, or never by time. The three share every landing delay and have no take profit or trailing stop,
   so only the hold time differs. Stop loss and the down-flip limit still close them. AUTO ignores these lanes.
   They cost no extra RPC calls. Let a coin run for more than a day, and compare several coins.
-- The lab shares the arena's RPC budget. One coin with the arena stopped gets the most frequent data.
+- The lab shares the arena's RPC budget. All its coins are read in one RPC call.
 
 Lab results never count toward graduation. The live executor has no swap-and-re-enter mode.
 

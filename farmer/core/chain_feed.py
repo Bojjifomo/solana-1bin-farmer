@@ -155,7 +155,7 @@ class ChainFeed(LiveFeed):
             if not todo:
                 break
             if not self._budget(now, cap, urgent=True):
-                self.error = "The daily RPC limit is used up. The study continues tomorrow (UTC)."
+                self.error = "The daily RPC limit is used up. Paper tests continue tomorrow (UTC)."
                 return
             wanted = [(i, None) for i in todo] + [(i, n) for i in todo for n in self._arrays(i["pool"])]
             wanted, started = wanted[:100], time.monotonic()
