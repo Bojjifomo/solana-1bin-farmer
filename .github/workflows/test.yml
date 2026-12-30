@@ -1,0 +1,35 @@
+name: test
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+# Offline: no wallet, key or RPC link is given to these tests.
+env:
+  FARMER_OFFLINE: "1"
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: python -m unittest discover -s farmer/tests
+      - run: node --test farmer/tests/*.mjs
+      - name: Check JavaScript syntax
+        run: for f in farmer/executor/*.mjs farmer/web/*.js; do node --check "$f" || exit 1; done
+      - name: Check the pages in a browser, phone and desktop
+        run: |
+          pip install -r scripts/requirements-dev.txt
+          python -m playwright install --with-deps chromium
+          python scripts/check_layout.py
+          python scripts/check_arena_layout.py
